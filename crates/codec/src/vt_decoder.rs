@@ -248,18 +248,8 @@ impl Decoder {
 }
 
 /// Checks that the buffer is a sequence of `u32 BE length + NAL` with no slack.
-fn avcc_is_well_formed(mut data: &[u8]) -> bool {
-    while !data.is_empty() {
-        if data.len() < 4 {
-            return false;
-        }
-        let len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-        if len == 0 || len > data.len() - 4 {
-            return false;
-        }
-        data = &data[4 + len..];
-    }
-    true
+fn avcc_is_well_formed(data: &[u8]) -> bool {
+    !data.is_empty() && opensky_protocol::nal::avcc_nals(data).all(|nal| nal.is_ok())
 }
 
 extern "C" fn output_callback(

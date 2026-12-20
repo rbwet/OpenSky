@@ -33,34 +33,37 @@ async fn pinned_connection_carries_frames_and_messages() {
         assert!(matches!(hello, ClientMsg::Hello { ref token, .. } if token.expose() == "t0ken"));
         write_msg(&mut send, &HostMsg::Pong { client_us: 1, host_us: 2 }).await.unwrap();
 
-        let sender = VideoSender::new(conn.clone());
-        assert_eq!(sender.last_frame_id(), None);
-        assert_eq!(sender.backlog(), 0, "an empty queue reports no backlog");
-        assert!(sender.capacity() > host_tuning.datagram_send_buffer * 9 / 10);
+        let (mut sender, monitor) = VideoSender::new(conn.clone());
+        assert_eq!(monitor.last_frame_id(), None);
+        assert_eq!(monitor.backlog(), 0, "an empty queue reports no backlog");
+        assert!(monitor.capacity() > host_tuning.datagram_send_buffer * 9 / 10);
 
-        // A frame larger than the whole queue is refused outright: nothing is
-        // sent and no frame id is consumed.
+        // A frame larger than the whole queue can never be sent. That is
+        // reported as such (not as transient congestion), nothing is queued
+        // and no frame id is consumed.
         let huge = vec![0u8; host_tuning.datagram_send_buffer + 1];
         let err = sender.send(&meta(), true, &[&[0x67, 1], &[0x68, 2]], &huge).unwrap_err();
-        assert!(matches!(err, opensky_transport::SendError::WouldOverflow { .. }), "{err}");
-        assert_eq!(sender.last_frame_id(), None);
-        assert_eq!(sender.backlog(), 0);
+        assert!(matches!(err, opensky_transport::SendError::ExceedsCapacity { .. }), "{err}");
+        assert!(err.nothing_sent());
+        assert_eq!(monitor.last_frame_id(), None);
+        assert_eq!(monitor.backlog(), 0);
 
         let key: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let key: Vec<u8> = [&(key.len() as u32 - 4).to_be_bytes()[..], &[0x65], &key[5..]].concat();
         let sent = sender.send(&meta(), true, &[&[0x67, 1, 2], &[0x68, 3]], &key).unwrap();
         assert_eq!(sent.frame_id, 0);
         assert!(sent.datagrams > 100, "200 kB must span many datagrams, got {}", sent.datagrams);
-        let p = vec![7u8; 900];
+        let p: Vec<u8> = [&896u32.to_be_bytes()[..], &[0x41], &[7u8; 895]].concat();
         let sent = sender.send(&meta(), false, &[], &p).unwrap();
         assert_eq!((sent.frame_id, sent.datagrams), (1, 1));
-        assert_eq!(sender.last_frame_id(), Some(1));
+        assert_eq!(monitor.last_frame_id(), Some(1));
         // The queue drains back to exactly empty once everything is on the wire.
         let mut waited = 0;
-        while sender.backlog() != 0 && waited < 200 {
+        while monitor.backlog() != 0 && waited < 200 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             waited += 1;
         }
-        assert_eq!(sender.backlog(), 0, "backlog returns to zero after draining");
+        assert_eq!(monitor.backlog(), 0, "backlog returns to zero after draining");
         // Keep the connection up until the client is done.
         let _ = read_msg::<ClientMsg>(&mut recv).await;
         (key, p)
@@ -158,4 +161,63 @@ async fn oversized_message_is_rejected() {
     send.write_all(&[0u8; 16]).await.unwrap();
     let result = host.await.unwrap();
     assert!(matches!(result, Err(opensky_transport::FramingError::TooLarge(_))), "{result:?}");
+}
+
+/// When the queue cannot take a whole frame, the frame is refused outright
+/// rather than letting QUIC evict older datagrams (possibly its own fragments).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_that_does_not_fit_right_now_is_refused_whole() {
+    let identity = Identity::generate().unwrap();
+    // A small queue so it is easy to fill.
+    let tuning = Tuning { datagram_send_buffer: 64 * 1024, ..Tuning::default() };
+    let server = server_endpoint("127.0.0.1:0".parse().unwrap(), &identity, &tuning).unwrap();
+    let addr = server.local_addr().unwrap();
+    let client_tuning = tuning.clone();
+    // The client never reads datagrams; it only keeps the connection open.
+    let client = tokio::spawn(async move {
+        let (_ep, conn, _) = connect(addr, Some(identity.fingerprint()), &client_tuning).await.unwrap();
+        conn.closed().await;
+    });
+
+    let conn = server.accept().await.unwrap().await.unwrap();
+    let (mut sender, monitor) = VideoSender::new(conn.clone());
+    let frame = |len: usize, idr: bool| -> Vec<u8> {
+        [&(len as u32 - 4).to_be_bytes()[..], &[if idr { 0x65 } else { 0x41 }], &vec![3u8; len - 5]].concat()
+    };
+
+    // Queue frames faster than they can possibly drain until one is refused.
+    let big = frame(40_000, true);
+    let mut accepted = 0u32;
+    let refusal = loop {
+        match sender.send(&meta(), true, &[&[0x67, 1], &[0x68, 2]], &big) {
+            Ok(sent) => {
+                assert_eq!(sent.frame_id, accepted, "ids are consecutive");
+                accepted += 1;
+                assert!(accepted < 1_000, "the queue never filled");
+            }
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(refusal, opensky_transport::SendError::WouldOverflow { .. }), "{refusal}");
+    assert!(refusal.nothing_sent());
+    assert!(accepted >= 1);
+    // The refused frame consumed no id: the next accepted frame continues the sequence.
+    assert_eq!(monitor.last_frame_id(), Some(accepted - 1));
+    assert!(monitor.backlog() <= monitor.capacity(), "admission never overfills the queue");
+
+    // Once the backlog drains, the same frame is accepted with the next id.
+    let mut waited = 0;
+    while monitor.backlog() != 0 && waited < 400 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        waited += 1;
+    }
+    let sent = sender.send(&meta(), true, &[&[0x67, 1], &[0x68, 2]], &big).unwrap();
+    assert_eq!(sent.frame_id, accepted);
+
+    conn.close(0u32.into(), b"done");
+    let _ = client.await;
+    // After close, sends fail cleanly without consuming ids.
+    let err = sender.send(&meta(), false, &[], &frame(100, false)).unwrap_err();
+    assert!(matches!(err, opensky_transport::SendError::Unavailable), "{err}");
+    assert_eq!(monitor.last_frame_id(), Some(accepted));
 }

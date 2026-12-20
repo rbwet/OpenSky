@@ -50,23 +50,94 @@ pub fn parse_fingerprint(s: &str) -> Result<Fingerprint> {
     Ok(Fingerprint(arr))
 }
 
-/// Reads a secret file, refusing anything that is not a regular file readable
-/// only by its owner (so a symlink, or a key some other user can read, is an
-/// error rather than something we quietly trust).
+/// Checks that `dir` is a directory only the current user controls: a real
+/// directory (not a symlink), owned by us, and not writable by anyone else.
 ///
-/// Returns `Ok(None)` if the file does not exist.
-pub fn read_secret_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
-    };
-    if !meta.file_type().is_file() {
-        bail!("{} is not a regular file (symlinks are not followed for secrets)", path.display());
+/// This is what makes the rest of the secret handling sound. If nobody else
+/// can create, rename or replace entries in the directory, then the files in
+/// it cannot be swapped out from under us between two operations.
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(dir).with_context(|| format!("inspecting {}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("{} is not a directory (a symlink is not accepted for secret storage)", dir.display());
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if meta.uid() != me {
+            bail!("{} is owned by uid {}, not by the current user (uid {me})", dir.display(), meta.uid());
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o022 != 0 {
+            bail!(
+                "{} is writable by other users (mode {:03o}); secrets cannot be stored safely there. Fix with `chmod go-w`.",
+                dir.display(),
+                mode
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Creates `dir` (mode 0700) if needed and verifies it with [`ensure_private_dir`].
+fn prepare_private_dir(dir: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(dir).is_err() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    ensure_private_dir(dir)
+}
+
+/// Reads a secret file from a private directory.
+///
+/// The file is opened without following symlinks and every check (regular
+/// file, owned by us, mode 0600) is made on the *opened descriptor*, which is
+/// then the one that is read — so what was checked is what was read.
+///
+/// Returns `Ok(None)` if the file (or its directory) does not exist.
+pub fn read_secret_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        _ => ensure_private_dir(dir)?,
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        // O_NOFOLLOW on a symlink fails with ELOOP.
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            bail!("{} is a symlink; secrets are only read from regular files", path.display())
+        }
+        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+    };
+    let meta = file.metadata().with_context(|| format!("inspecting {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = unsafe { libc::geteuid() };
+        if meta.uid() != me {
+            bail!("{} is owned by uid {}, not by the current user (uid {me})", path.display(), meta.uid());
+        }
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             bail!(
@@ -77,20 +148,25 @@ pub fn read_secret_file(path: &Path) -> Result<Option<Vec<u8>>> {
             );
         }
     }
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if meta.len() > 1024 * 1024 {
+        bail!("{} is implausibly large for a secret ({} bytes)", path.display(), meta.len());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes).with_context(|| format!("reading {}", path.display()))?;
     if bytes.is_empty() {
         bail!("{} is empty; delete it to generate a new one", path.display());
     }
     Ok(Some(bytes))
 }
 
-/// Atomically installs a new secret file at `path` with mode 0600.
+/// Atomically installs a new secret file at `path` with mode 0600, in a
+/// directory verified to be private.
 ///
 /// Returns `Ok(false)` — leaving the existing file untouched — if something is
 /// already there, including when another process won the race to create it.
 pub fn install_secret_file(path: &Path, bytes: &[u8]) -> Result<bool> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    create_private_dir(dir)?;
+    prepare_private_dir(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("secret");
     let nonce = ring::digest::digest(
         &ring::digest::SHA256,
@@ -127,22 +203,11 @@ pub fn install_secret_file(path: &Path, bytes: &[u8]) -> Result<bool> {
     }
 }
 
-fn create_private_dir(dir: &Path) -> Result<()> {
-    if dir.is_dir() {
-        return Ok(());
-    }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir).with_context(|| format!("creating {}", dir.display()))
-}
-
 const MAGIC: &[u8; 8] = b"OSKYID1\n";
 const FILE_NAME: &str = "host-identity.bin";
+/// Layout used before the single-file format: certificate and key side by side.
+const LEGACY_CERT: &str = "host-cert.der";
+const LEGACY_KEY: &str = "host-key.der";
 
 #[derive(Clone)]
 pub struct Identity {
@@ -171,13 +236,50 @@ impl Identity {
                 )
             });
         }
-        let fresh = Self::generate()?;
+        // No identity in the current format. Before minting a new one, look
+        // for one in the older two-file layout: silently replacing it would
+        // change the fingerprint every paired client has pinned.
+        let fresh = match Self::load_legacy(dir)? {
+            Some(legacy) => legacy,
+            None => Self::generate()?,
+        };
         if install_secret_file(&path, &fresh.encode())? {
             return Ok(fresh);
         }
         // Another process created it first; use theirs so both agree.
         let bytes = read_secret_file(&path)?.with_context(|| format!("{} vanished while loading", path.display()))?;
         Self::decode(&bytes).with_context(|| format!("host identity {} is corrupt", path.display()))
+    }
+
+    /// Reads an identity stored as `host-cert.der` + `host-key.der`.
+    ///
+    /// `Ok(None)` if neither file exists. A partial or invalid pair is an
+    /// error: that is a damaged install, and the user has to decide whether to
+    /// restore it or delete it and re-pair.
+    fn load_legacy(dir: &Path) -> Result<Option<Self>> {
+        let cert_path = dir.join(LEGACY_CERT);
+        let key_path = dir.join(LEGACY_KEY);
+        let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        match (exists(&cert_path), exists(&key_path)) {
+            (false, false) => return Ok(None),
+            (true, true) => {}
+            _ => bail!(
+                "found only one of {LEGACY_CERT} / {LEGACY_KEY} in {}. Restore the missing file, or delete the \
+                 remaining one to generate a new identity (every client will then need to pair again).",
+                dir.display()
+            ),
+        }
+        // The key gets the full secret-file treatment. The certificate is
+        // public; it only has to be a regular file in the (verified) directory.
+        let key_der = read_secret_file(&key_path)?.with_context(|| format!("{} vanished", key_path.display()))?;
+        let cert_meta = std::fs::symlink_metadata(&cert_path)?;
+        if !cert_meta.file_type().is_file() {
+            bail!("{} is not a regular file", cert_path.display());
+        }
+        let cert_der = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
+        let id = Self { cert_der, key_der };
+        id.validate().with_context(|| format!("legacy identity in {} is invalid", dir.display()))?;
+        Ok(Some(id))
     }
 
     pub fn fingerprint(&self) -> Fingerprint {
@@ -316,7 +418,7 @@ mod tests {
         std::fs::rename(&path, &real).unwrap();
         std::os::unix::fs::symlink(&real, &path).unwrap();
         let err = format!("{:#}", Identity::load_or_generate(&dir).err().unwrap());
-        assert!(err.contains("not a regular file"), "{err}");
+        assert!(err.contains("is a symlink"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -339,6 +441,77 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         assert!(!install_secret_file(&path, b"other").unwrap());
         assert_eq!(read_secret_file(&path).unwrap().unwrap(), b"secret");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Upgrading from the two-file layout must keep the fingerprint clients pinned.
+    #[test]
+    fn legacy_identity_is_migrated_not_replaced() {
+        let dir = temp_dir("id-legacy");
+        prepare_private_dir(&dir).unwrap();
+        let old = Identity::generate().unwrap();
+        std::fs::write(dir.join(LEGACY_CERT), &old.cert_der).unwrap();
+        assert!(install_secret_file(&dir.join(LEGACY_KEY), &old.key_der).unwrap());
+
+        let loaded = Identity::load_or_generate(&dir).unwrap();
+        assert_eq!(loaded.fingerprint(), old.fingerprint(), "the existing identity is kept");
+        assert!(dir.join(FILE_NAME).exists(), "and stored in the current format");
+        // From now on the new file is authoritative, even if the legacy files go away.
+        std::fs::remove_file(dir.join(LEGACY_CERT)).unwrap();
+        std::fs::remove_file(dir.join(LEGACY_KEY)).unwrap();
+        assert_eq!(Identity::load_or_generate(&dir).unwrap().fingerprint(), old.fingerprint());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_legacy_identity_is_an_error_not_a_rekey() {
+        // Only one of the two files.
+        let dir = temp_dir("id-legacy-half");
+        prepare_private_dir(&dir).unwrap();
+        let old = Identity::generate().unwrap();
+        std::fs::write(dir.join(LEGACY_CERT), &old.cert_der).unwrap();
+        let err = format!("{:#}", Identity::load_or_generate(&dir).err().unwrap());
+        assert!(err.contains("found only one of"), "{err}");
+        assert!(!dir.join(FILE_NAME).exists(), "nothing was generated");
+
+        // Both present, but the key belongs to a different certificate.
+        let other = Identity::generate().unwrap();
+        assert!(install_secret_file(&dir.join(LEGACY_KEY), &other.key_der).unwrap());
+        let err = format!("{:#}", Identity::load_or_generate(&dir).err().unwrap());
+        assert!(err.contains("legacy identity") && err.contains("invalid"), "{err}");
+        assert!(!dir.join(FILE_NAME).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_directories_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        // A directory other users can write to: they could swap files in it.
+        let dir = temp_dir("id-dir-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = format!("{:#}", Identity::load_or_generate(&dir).err().unwrap());
+        assert!(err.contains("writable by other users"), "{err}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing was written there");
+
+        // An identity that exists is not read from such a directory either.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let id = Identity::load_or_generate(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(Identity::load_or_generate(&dir).is_err(), "group-writable");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(Identity::load_or_generate(&dir).unwrap().fingerprint(), id.fingerprint(), "readable-by-others is fine");
+
+        // A symlink standing in for the state directory is not followed.
+        let link = temp_dir("id-dir-link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let err = format!("{:#}", Identity::load_or_generate(&link).err().unwrap());
+        assert!(err.contains("not a directory"), "{err}");
+        assert!(read_secret_file(&link.join(FILE_NAME)).is_err());
+        assert!(install_secret_file(&link.join("x"), b"y").is_err());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

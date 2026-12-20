@@ -181,7 +181,12 @@ struct BaseAddressLock {
 impl BaseAddressLock {
     fn acquire(pb: CVPixelBufferRef, flags: u64) -> Option<Self> {
         // SAFETY: `pb` is a valid pixel buffer for the lifetime of the guard.
-        (unsafe { CVPixelBufferLockBaseAddress(pb, flags) } == 0).then_some(Self { pb, flags })
+        if unsafe { CVPixelBufferLockBaseAddress(pb, flags) } != 0 {
+            // No guard is constructed on failure: constructing one (even to
+            // discard it) would run `Drop` and unlock a buffer we never locked.
+            return None;
+        }
+        Some(Self { pb, flags })
     }
 
     fn plane_count(&self) -> usize {

@@ -112,6 +112,21 @@ fn roundtrip(codec: Codec, rate_control: RateControl) {
     }
     assert!(frames[0].data.len() > 4 * frames[5].data.len(), "keyframes dwarf P-frames");
 
+    // What the real hardware encoder emits must satisfy the receiver's
+    // bitstream check: keyframes are recognised as random-access pictures with
+    // complete parameter sets, and P-frames are never mistaken for them.
+    for (i, f) in frames.iter().enumerate() {
+        let ps: Vec<&[u8]> = f.param_sets.iter().map(|p| p.as_slice()).collect();
+        let verdict = opensky_protocol::nal::inspect(codec, &ps, &f.data);
+        let expect = if f.keyframe { opensky_protocol::nal::Verdict::Keyframe } else { opensky_protocol::nal::Verdict::Dependent };
+        assert_eq!(verdict, expect, "frame {i} (keyframe={})", f.keyframe);
+        if !f.keyframe {
+            // Even with a real keyframe's parameter sets attached.
+            let key_ps: Vec<&[u8]> = frames[0].param_sets.iter().map(|p| p.as_slice()).collect();
+            assert_eq!(opensky_protocol::nal::inspect(codec, &key_ps, &f.data), opensky_protocol::nal::Verdict::Dependent);
+        }
+    }
+
     let mut dec = Decoder::new();
     let mut decode_us = Vec::new();
     for (i, f) in frames.iter().enumerate() {
@@ -301,6 +316,23 @@ fn lost_output_forces_a_keyframe() {
     enc.flush();
     assert!(!out.lock().unwrap()[4].keyframe, "back to P-frames afterwards");
     assert_eq!(enc.frames_suppressed(), 0);
+
+    // A static screen: the same picture is submitted again, with the same
+    // capture time, purely to obtain a keyframe. The encoder must accept the
+    // repeat (it keeps presentation timestamps increasing itself).
+    let still = pattern_frame(&pool, 5);
+    let t = now_us();
+    let times = FrameTimes { display_us: t, captured_us: t, encode_start_us: 0 };
+    enc.encode(&still, times, false).expect("first submission");
+    enc.encode(&still, times, true).expect("identical resubmission");
+    enc.encode(&still, FrameTimes { display_us: t - 1_000, ..times }, false).expect("an older timestamp is tolerated too");
+    enc.flush();
+    assert_eq!(enc.failures().0, 0, "{:?}", enc.failures());
+    {
+        let frames = out.lock().unwrap();
+        assert_eq!(frames.len(), 8);
+        assert!(frames[6].keyframe, "the resubmission produced the requested keyframe");
+    }
 
     // The recovery keyframe decodes cleanly from a fresh decoder.
     let frames = out.lock().unwrap();

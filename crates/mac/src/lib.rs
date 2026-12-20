@@ -11,6 +11,7 @@ pub mod cf;
 pub mod cg;
 pub mod cm;
 pub mod cv;
+pub mod thread;
 pub mod vt;
 
 pub use cf::{CfDict, CfOwned, OSStatus};

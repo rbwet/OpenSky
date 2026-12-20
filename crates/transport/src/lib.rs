@@ -18,7 +18,7 @@ mod video;
 pub use framing::{read_msg, write_msg, FramingError};
 pub use identity::{install_secret_file, parse_fingerprint, read_secret_file, Fingerprint, Identity};
 pub use tls::{client_config, server_config, transport_config, CongestionControl, PinnedServer, Tuning};
-pub use video::{SendError, SentFrame, VideoSender};
+pub use video::{SendError, SendMonitor, SentFrame, VideoSender};
 
 use anyhow::{Context, Result};
 use std::net::SocketAddr;

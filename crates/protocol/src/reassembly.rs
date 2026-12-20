@@ -23,7 +23,7 @@
 //! Invariant: `chain_ok` implies `watermark == last_delivered`. Every event that
 //! moves the watermark past an undelivered frame also clears `chain_ok`.
 
-use crate::msg::Codec;
+use crate::nal::{self, Verdict};
 use crate::wire::{parse_frame, FragHeader, WireError, MAX_FRAME_BYTES};
 
 /// How many frames may be partially assembled at once. Fragments of consecutive
@@ -107,14 +107,6 @@ impl Partial {
 #[inline]
 fn newer(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
-}
-
-/// A keyframe must carry the parameter sets a decoder needs to start from it.
-fn min_param_sets(codec: Codec) -> usize {
-    match codec {
-        Codec::H264 => 2, // SPS + PPS
-        Codec::Hevc => 3, // VPS + SPS + PPS
-    }
 }
 
 pub struct Reassembler {
@@ -280,15 +272,26 @@ impl Reassembler {
         self.advance_watermark(frame_id);
 
         let payload = done.finish();
-        // Structural validation before the frame can affect chain state: a
-        // "keyframe" that a decoder could not actually start from must not
-        // clear the recovery state.
-        let well_formed = payload.len() <= MAX_FRAME_BYTES
-            && match parse_frame(&payload) {
-                Ok(f) => !keyframe || f.param_sets.len() >= min_param_sets(f.meta.codec),
-                Err(_) => false,
-            };
-        if !well_formed {
+        // Look inside the bitstream before the frame can affect chain state.
+        // The header's keyframe flag is only a claim: recovery is declared
+        // solely when the access unit really is a random-access picture with
+        // the parameter sets needed to start a decoder from nothing. Valid
+        // parameter sets in front of a dependent picture do not qualify.
+        let verdict = if payload.len() > MAX_FRAME_BYTES {
+            Verdict::Malformed
+        } else {
+            match parse_frame(&payload) {
+                Ok(f) => nal::inspect(f.meta.codec, &f.param_sets, f.data),
+                Err(_) => Verdict::Malformed,
+            }
+        };
+        // A frame whose flag disagrees with its contents is not trusted either way.
+        let consistent = match verdict {
+            Verdict::Keyframe => keyframe,
+            Verdict::Dependent => !keyframe,
+            Verdict::Malformed => false,
+        };
+        if !consistent {
             self.stats.frames_lost += 1;
             return self.chain_broken(now_us);
         }
@@ -380,6 +383,7 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msg::Codec;
     use crate::wire::{fragment_frame, write_frame_prefix, FrameMeta};
 
     const STALL: u64 = 50_000;
@@ -397,12 +401,25 @@ mod tests {
         }
     }
 
-    /// A well-formed frame payload of roughly `len` bytes.
+    const SPS: &[u8] = &[0x67, 1, 2, 3];
+    const PPS: &[u8] = &[0x68, 4];
+
+    /// One H.264 slice NAL (IDR or non-IDR) of `len` bytes, AVCC-framed.
+    fn slice(id: u32, idr: bool, len: usize) -> Vec<u8> {
+        let len = len.max(2);
+        let mut au = (len as u32).to_be_bytes().to_vec();
+        au.push(if idr { 0x65 } else { 0x41 });
+        au.extend((1..len).map(|i| (i as u32).wrapping_mul(31).wrapping_add(id) as u8));
+        au
+    }
+
+    /// A well-formed H.264 frame payload: a real keyframe (parameter sets + IDR
+    /// slice) or a real P-frame, with roughly `len` bytes of slice data.
     fn payload(id: u32, key: bool, len: usize) -> Vec<u8> {
         let mut p = Vec::new();
-        let sets: &[&[u8]] = if key { &[&[0x67, 1, 2, 3], &[0x68, 4]] } else { &[] };
+        let sets: &[&[u8]] = if key { &[SPS, PPS] } else { &[] };
         write_frame_prefix(&meta(Codec::H264), sets, &mut p);
-        p.extend((0..len.max(1)).map(|i| (i as u32).wrapping_mul(31).wrapping_add(id) as u8));
+        p.extend(slice(id, key, len));
         p
     }
 
@@ -724,15 +741,62 @@ mod tests {
         assert_eq!(feed_at(&mut r, &fake, 10), vec![]);
         assert!(r.waiting_for_keyframe());
 
-        // HEVC needs three parameter sets; two is not enough.
-        let mut hevc = Vec::new();
-        write_frame_prefix(&meta(Codec::Hevc), &[&[1, 2], &[3, 4]], &mut hevc);
-        hevc.extend_from_slice(&[0, 0, 0, 1, 9]);
-        assert_eq!(feed_at(&mut r, &split(2, true, &hevc), 20), vec![]);
+        // An IDR slice with no parameter sets cannot start a decoder either.
+        let mut bare_idr = Vec::new();
+        write_frame_prefix(&meta(Codec::H264), &[], &mut bare_idr);
+        bare_idr.extend(slice(2, true, 100));
+        assert_eq!(feed_at(&mut r, &split(2, true, &bare_idr), 20), vec![]);
         assert!(r.waiting_for_keyframe());
 
         let (k3, kb) = frags(3, true, 300);
         assert_eq!(feed_at(&mut r, &k3, 30), vec![frame(3, true, kb)]);
+    }
+
+    /// The subtle one: every fragment says "keyframe", and the frame carries
+    /// perfectly valid SPS/PPS copied from an earlier keyframe — but the picture
+    /// itself is an ordinary P-frame. It must not be accepted as recovery.
+    #[test]
+    fn real_parameter_sets_on_a_dependent_picture_do_not_heal_the_chain() {
+        let mut r = new();
+        let (k, _) = frags(0, true, 300);
+        feed(&mut r, &k);
+        r.decoder_failed(0);
+
+        let mut disguised = Vec::new();
+        write_frame_prefix(&meta(Codec::H264), &[SPS, PPS], &mut disguised);
+        disguised.extend(slice(1, false, 200)); // non-IDR slice
+        assert_eq!(feed_at(&mut r, &split(1, true, &disguised), 10), vec![]);
+        assert!(r.waiting_for_keyframe());
+        assert_eq!(r.last_delivered(), Some(0));
+
+        // Parameter sets of the wrong NAL type are refused too.
+        let mut wrong_sets = Vec::new();
+        write_frame_prefix(&meta(Codec::H264), &[&[1, 2, 3], &[4, 5]], &mut wrong_sets);
+        wrong_sets.extend(slice(2, true, 200));
+        assert_eq!(feed_at(&mut r, &split(2, true, &wrong_sets), 20), vec![]);
+        assert!(r.waiting_for_keyframe());
+
+        // And a keyframe whose access unit has a corrupt AVCC length.
+        let mut bad_len = Vec::new();
+        write_frame_prefix(&meta(Codec::H264), &[SPS, PPS], &mut bad_len);
+        bad_len.extend_from_slice(&[0, 0, 9, 9, 0x65, 1, 2]);
+        assert_eq!(feed_at(&mut r, &split(3, true, &bad_len), 30), vec![]);
+        assert!(r.waiting_for_keyframe());
+
+        let (k4, kb) = frags(4, true, 300);
+        assert_eq!(feed_at(&mut r, &k4, 40), vec![frame(4, true, kb)]);
+        assert_eq!(r.stats().frames_delivered, 2);
+    }
+
+    /// The reverse mislabelling: a real keyframe sent with the keyframe flag
+    /// clear is not delivered as a P-frame (its flag and contents disagree).
+    #[test]
+    fn unflagged_keyframe_is_not_trusted() {
+        let mut r = new();
+        let (k, _) = frags(0, true, 300);
+        feed(&mut r, &k);
+        let body = payload(1, true, 100);
+        assert_eq!(feed(&mut r, &split(1, false, &body)), vec![Output::NeedKeyframe]);
     }
 
     #[test]

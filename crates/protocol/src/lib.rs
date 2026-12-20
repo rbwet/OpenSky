@@ -16,6 +16,7 @@ pub mod clock;
 pub mod input;
 pub mod keymap;
 pub mod msg;
+pub mod nal;
 pub mod reassembly;
 pub mod wire;
 

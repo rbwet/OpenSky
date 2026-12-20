@@ -15,7 +15,7 @@ use opensky_protocol::clock::now_us;
 use opensky_protocol::msg::Codec;
 use parking_lot::Mutex;
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeError {
@@ -91,18 +91,59 @@ pub struct EncodedFrame<'a> {
 
 type OutputFn = dyn FnMut(EncodedFrame<'_>) + Send;
 
+/// Tracks whether the stream of frames released to the consumer is still a
+/// decodable chain, and decides what may be released.
+///
+/// The chain breaks when an access unit the encoder produced (and may reference
+/// from later frames) never reaches the consumer. From then on dependent frames
+/// are useless to a receiver — worse, they would arrive with consecutive ids
+/// and be decoded against the wrong reference — so they are withheld until a
+/// keyframe restarts the chain. Frames already in flight inside the encoder
+/// when the break happens are covered: they pass through [`ChainGate::admit`]
+/// like any other output.
+#[derive(Default)]
+struct ChainGate {
+    broken: AtomicBool,
+    suppressed: AtomicU64,
+}
+
+impl ChainGate {
+    fn break_chain(&self) {
+        self.broken.store(true, Ordering::Release);
+    }
+
+    fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
+    }
+
+    /// Whether an encoded frame may be released to the consumer.
+    ///
+    /// A keyframe is always released and heals the chain. The flag is cleared
+    /// *before* the caller hands the frame over, so a consumer that fails to
+    /// deliver that keyframe can break the chain again without a lost update.
+    fn admit(&self, keyframe: bool) -> bool {
+        if !self.is_broken() {
+            return true;
+        }
+        if keyframe {
+            self.broken.store(false, Ordering::Release);
+            return true;
+        }
+        self.suppressed.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
 struct CallbackCtx {
     codec: Codec,
     on_frame: Mutex<Box<OutputFn>>,
     dropped: AtomicU64,
     failed: AtomicU64,
     last_error: AtomicU32,
-    /// Set when an access unit the encoder produced (and may reference from
-    /// later frames) never reached `on_frame`. While set, P-frames are
-    /// withheld — the receiver could not decode them — and the next submitted
-    /// frame is forced to be a keyframe, which clears it.
-    chain_broken: AtomicBool,
-    suppressed: AtomicU64,
+    gate: ChainGate,
+    /// Last presentation timestamp submitted; VideoToolbox requires them to
+    /// increase strictly.
+    last_pts_us: AtomicI64,
 }
 
 impl CallbackCtx {
@@ -110,7 +151,7 @@ impl CallbackCtx {
     fn lost_output(&self, status: OSStatus) {
         self.failed.fetch_add(1, Ordering::Relaxed);
         self.last_error.store(status as u32, Ordering::Relaxed);
-        self.chain_broken.store(true, Ordering::Release);
+        self.gate.break_chain();
     }
 }
 
@@ -151,8 +192,8 @@ impl Encoder {
             dropped: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             last_error: AtomicU32::new(0),
-            chain_broken: AtomicBool::new(false),
-            suppressed: AtomicU64::new(0),
+            gate: ChainGate::default(),
+            last_pts_us: AtomicI64::new(i64::MIN),
         }));
 
         let codec_type = match config.codec {
@@ -314,6 +355,14 @@ impl Encoder {
     pub fn encode(&self, frame: &PixelBuffer, mut times: FrameTimes, force_keyframe: bool) -> Result<(), EncodeError> {
         let force_keyframe = force_keyframe || self.chain_broken();
         times.encode_start_us = now_us();
+        // VideoToolbox requires strictly increasing presentation timestamps.
+        // A frame that is submitted again (to produce a keyframe from a static
+        // screen) or that carries a repeated capture time is nudged forward;
+        // `times.display_us` itself is left alone for latency accounting.
+        // `encode` is called from one thread, so a plain load/store suffices.
+        let ctx = unsafe { &*self.ctx };
+        let pts_us = (times.display_us.min(i64::MAX as u64) as i64).max(ctx.last_pts_us.load(Ordering::Relaxed).saturating_add(1));
+        ctx.last_pts_us.store(pts_us, Ordering::Relaxed);
         let refcon = Box::into_raw(Box::new(times));
         let props = if force_keyframe {
             let mut d = CfDict::new();
@@ -326,7 +375,7 @@ impl Encoder {
             VTCompressionSessionEncodeFrame(
                 self.session.as_mut_ptr(),
                 frame.as_ptr(),
-                CMTime::from_micros(times.display_us as i64),
+                CMTime::from_micros(pts_us),
                 CMTime::INVALID,
                 props.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
                 refcon as *mut c_void,
@@ -370,18 +419,18 @@ impl Encoder {
     ///
     /// [`encode`]: Encoder::encode
     pub fn chain_broken(&self) -> bool {
-        unsafe { (*self.ctx).chain_broken.load(Ordering::Acquire) }
+        unsafe { (*self.ctx).gate.is_broken() }
     }
 
     /// Lets the consumer report that it could not deliver a frame it was handed
     /// (e.g. the network layer refused it), with the same consequences.
     pub fn mark_chain_broken(&self) {
-        unsafe { (*self.ctx).chain_broken.store(true, Ordering::Release) };
+        unsafe { (*self.ctx).gate.break_chain() };
     }
 
     /// P-frames withheld because they followed a lost output.
     pub fn frames_suppressed(&self) -> u64 {
-        unsafe { (*self.ctx).suppressed.load(Ordering::Relaxed) }
+        unsafe { (*self.ctx).gate.suppressed.load(Ordering::Relaxed) }
     }
 
     /// Frames the encoder chose to drop (rate control), since creation.
@@ -524,15 +573,8 @@ extern "C" fn output_callback(
             return;
         }
 
-        if ctx.chain_broken.load(Ordering::Acquire) {
-            if !keyframe {
-                // Depends on a picture the receiver never got: withhold it.
-                ctx.suppressed.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            // This keyframe restarts the chain. Clear the flag *before* handing
-            // it over so the consumer can set it again if delivery fails.
-            ctx.chain_broken.store(false, Ordering::Release);
+        if !ctx.gate.admit(keyframe) {
+            return; // depends on a picture the receiver never got
         }
 
         let frame = EncodedFrame {
@@ -546,5 +588,58 @@ extern "C" fn output_callback(
             encode_end_us,
         };
         (ctx.on_frame.lock())(frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChainGate;
+
+    /// The asynchronous case: an output is lost while later dependent pictures
+    /// are already inside the encoder. Every one of them must be withheld, and
+    /// only a keyframe reopens the gate.
+    #[test]
+    fn in_flight_p_frames_are_withheld_until_a_keyframe() {
+        let gate = ChainGate::default();
+        assert!(gate.admit(true), "initial keyframe");
+        assert!(gate.admit(false));
+        assert!(gate.admit(false));
+
+        gate.break_chain(); // frame N was lost before reaching the consumer
+        assert!(gate.is_broken());
+        // Frames N+1..N+3 were submitted before the loss was known.
+        assert!(!gate.admit(false));
+        assert!(!gate.admit(false));
+        assert!(!gate.admit(false));
+        assert!(gate.is_broken(), "P-frames never heal the chain");
+        assert_eq!(gate.suppressed.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        assert!(gate.admit(true), "the forced keyframe is released...");
+        assert!(!gate.is_broken(), "...and heals the chain");
+        assert!(gate.admit(false));
+        assert_eq!(gate.suppressed.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    /// The consumer fails to deliver the recovery keyframe itself: because the
+    /// flag was cleared before hand-off, its report is not lost.
+    #[test]
+    fn a_failed_recovery_keyframe_rebreaks_the_chain() {
+        let gate = ChainGate::default();
+        gate.break_chain();
+        assert!(gate.admit(true)); // released to the consumer...
+        gate.break_chain(); // ...which could not send it
+        assert!(gate.is_broken());
+        assert!(!gate.admit(false));
+        assert!(gate.admit(true));
+        assert!(!gate.is_broken());
+    }
+
+    #[test]
+    fn repeated_breaks_are_idempotent() {
+        let gate = ChainGate::default();
+        gate.break_chain();
+        gate.break_chain();
+        assert!(gate.admit(true));
+        assert!(gate.admit(false), "one keyframe is enough");
     }
 }
