@@ -53,11 +53,17 @@ pub struct RateController {
     /// Consecutive congested intervals spent at the bitrate floor.
     floor_strikes: u32,
     calm_since_us: u64,
+    /// Consecutive cuts made because of elevated RTT alone, and the RTT at the
+    /// first of them. If cutting does not bring the RTT down, the delay was
+    /// never ours to fix (a longer route, a VPN hop) and becomes the new floor.
+    delay_strikes: u32,
+    delay_rtt_us: u64,
 }
 
 const DECREASE_HOLD_US: u64 = 300_000;
 const INCREASE_EVERY_US: u64 = 200_000;
 const RTT_FLOOR_WINDOW_US: u64 = 10_000_000;
+const DELAY_STRIKES: u32 = 3;
 
 impl RateController {
     pub fn new(cfg: RateConfig) -> Self {
@@ -75,6 +81,8 @@ impl RateController {
             probing: true,
             floor_strikes: 0,
             calm_since_us: 0,
+            delay_strikes: 0,
+            delay_rtt_us: 0,
         }
     }
 
@@ -113,12 +121,32 @@ impl RateController {
         let delayed = self.rtt_floor_us != u64::MAX && s.rtt_us > self.rtt_floor_us * 2 + 10_000;
         let lossy = loss > 0.02 || s.client_frames_lost >= 3;
         let congested = backlogged || delayed || lossy;
+        let delay_only = delayed && !backlogged && !lossy;
+        if !delay_only {
+            self.delay_strikes = 0;
+        }
 
         if congested {
             self.probing = false;
             self.calm_since_us = 0;
             if s.now_us.saturating_sub(self.last_decrease_us) >= DECREASE_HOLD_US {
                 self.last_decrease_us = s.now_us;
+                if delay_only {
+                    if self.delay_strikes == 0 {
+                        self.delay_rtt_us = s.rtt_us;
+                    }
+                    self.delay_strikes += 1;
+                    // Three cuts (~1 s, bitrate down to ~40%) and the RTT has
+                    // not come down by even a fifth: our traffic is not what
+                    // is causing it. Accept it as the path's baseline.
+                    if self.delay_strikes >= DELAY_STRIKES && s.rtt_us * 5 >= self.delay_rtt_us * 4 {
+                        self.rtt_floor_us = s.rtt_us;
+                        self.rtt_floor_at_us = s.now_us;
+                        self.delay_strikes = 0;
+                        let after = self.current();
+                        return (after != before).then_some(after);
+                    }
+                }
                 if self.bps > self.cfg.min_bps {
                     // A backlog is unambiguous; cut harder than for stray loss.
                     let factor = if backlogged { 0.6 } else { 0.75 };
@@ -289,17 +317,50 @@ mod tests {
         let mut rc = RateController::new(cfg());
         let mut now = 1_000_000;
         rc.update(&healthy(&rc, now));
-        // The path changes: RTT is now a steady 30 ms. Congested at first...
+        // The path changes: RTT is now a steady 30 ms. That looks like
+        // congestion at first, so the bitrate is cut...
         now += 100_000;
         let s = Sample { rtt_us: 30_000, ..healthy(&rc, now) };
         assert!(rc.update(&s).is_some());
-        let low = rc.current().bitrate_bps;
-        // ...but once the floor window expires, 30 ms is the new normal.
+        let first_cut = rc.current().bitrate_bps;
+        // ...but cutting does not bring the RTT down, so within about a second
+        // 30 ms is accepted as the new baseline and the cuts stop.
+        let mut lowest = first_cut;
+        for _ in 0..30 {
+            now += 100_000;
+            let s = Sample { rtt_us: 30_000, ..healthy(&rc, now) };
+            rc.update(&s);
+            lowest = lowest.min(rc.current().bitrate_bps);
+        }
+        assert!(lowest >= first_cut * 9 / 20, "cut at most twice more before re-baselining (lowest {lowest}, first cut {first_cut})");
+        assert_eq!(rc.current().fps, 60, "never fell back to lowering the frame rate");
+        // From there it climbs all the way back.
         for _ in 0..200 {
             now += 100_000;
             let s = Sample { rtt_us: 30_000, ..healthy(&rc, now) };
             rc.update(&s);
         }
-        assert!(rc.current().bitrate_bps > low * 2, "recovered to {} from {low}", rc.current().bitrate_bps);
+        assert_eq!(rc.current().bitrate_bps, 20_000_000);
+    }
+
+    /// Delay that *does* respond to cutting is real congestion: keep cutting.
+    #[test]
+    fn self_inflicted_delay_is_not_rebaselined() {
+        let mut rc = RateController::new(cfg());
+        let mut now = 1_000_000;
+        rc.update(&healthy(&rc, now)); // 2 ms floor
+        // RTT is high but falls as we back off: a queue we are filling.
+        for rtt in [60_000u64, 60_000, 60_000, 40_000, 40_000, 40_000, 26_000, 26_000, 26_000, 18_000, 18_000, 18_000] {
+            now += 100_000;
+            let s = Sample { rtt_us: rtt, ..healthy(&rc, now) };
+            rc.update(&s);
+        }
+        // Still treated as congested at 18 ms (9x the 2 ms floor): had the
+        // floor been reset to one of those RTTs, the bitrate would be rising.
+        let before = rc.current().bitrate_bps;
+        now += 400_000;
+        let s = Sample { rtt_us: 18_000, ..healthy(&rc, now) };
+        rc.update(&s);
+        assert!(rc.current().bitrate_bps < before, "an 18 ms RTT against a 2 ms floor still cuts");
     }
 }

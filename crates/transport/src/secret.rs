@@ -282,6 +282,13 @@ impl PrivateDir {
     /// it, then linked into place; a hard link is an atomic "create if absent".
     pub fn install_secret(&self, name: &str, bytes: &[u8]) -> Result<bool> {
         let c_name = component(name)?;
+        // Never install something `read_secret` would then refuse to load.
+        if bytes.is_empty() {
+            bail!("refusing to install an empty secret as {}", self.describe(name));
+        }
+        if bytes.len() as u64 > MAX_SECRET_BYTES {
+            bail!("refusing to install a {} byte secret as {} (limit {MAX_SECRET_BYTES})", bytes.len(), self.describe(name));
+        }
         let nonce = ring::digest::digest(
             &ring::digest::SHA256,
             format!("{:?}{}{:?}", std::time::SystemTime::now(), std::process::id(), std::thread::current().id()).as_bytes(),
@@ -373,6 +380,22 @@ mod tests {
 
         assert!(dir.remove("key").unwrap());
         assert!(!dir.remove("key").unwrap());
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn empty_or_oversized_secrets_are_not_installed() {
+        let path = temp_path("sizes");
+        let dir = PrivateDir::open_or_create(&path).unwrap();
+        assert!(err_text(dir.install_secret("key", b"")).contains("empty"));
+        let huge = vec![1u8; MAX_SECRET_BYTES as usize + 1];
+        assert!(err_text(dir.install_secret("key", &huge)).contains("limit"));
+        assert!(!dir.exists("key").unwrap(), "nothing was installed");
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0, "and no temp file was left");
+        // The largest allowed secret round-trips.
+        let max = vec![7u8; MAX_SECRET_BYTES as usize];
+        assert!(dir.install_secret("key", &max).unwrap());
+        assert_eq!(dir.read_secret("key").unwrap().unwrap().len(), max.len());
         std::fs::remove_dir_all(&path).unwrap();
     }
 

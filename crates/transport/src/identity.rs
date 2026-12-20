@@ -309,8 +309,9 @@ mod tests {
 
     #[test]
     fn concurrent_first_use_agrees_on_one_identity() {
+        // The directory does not exist yet: the racers also create it concurrently.
         let dir = temp_dir("id-race");
-        PrivateDir::open_or_create(&dir).unwrap();
+        assert!(!dir.exists());
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let dir = dir.clone();

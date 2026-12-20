@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "opensky_host"
+path = "src/lib.rs"
+
 [[bin]]
 name = "opensky-host"
 path = "src/main.rs"
@@ -29,6 +33,7 @@ rand.workspace = true
 hex.workspace = true
 subtle.workspace = true
 crossbeam-channel.workspace = true
+libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 opensky-mac.workspace = true

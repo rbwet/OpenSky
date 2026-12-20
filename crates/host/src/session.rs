@@ -63,6 +63,8 @@ pub struct Shared {
     stop_reason: Mutex<Option<String>>,
 }
 
+/// Held only to keep the frame source alive; dropping it stops capture.
+#[allow(dead_code)]
 enum Source {
     Screen(ScreenCapture),
     Test(TestSource),
