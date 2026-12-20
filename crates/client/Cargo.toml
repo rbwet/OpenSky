@@ -1,0 +1,37 @@
+[package]
+name = "opensky-client"
+description = "OpenSky client: connects to a host, hardware-decodes and presents the stream, sends input + mic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "opensky"
+path = "src/main.rs"
+
+[dependencies]
+opensky-protocol.workspace = true
+opensky-transport.workspace = true
+opensky-codec.workspace = true
+opensky-audio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+bytes.workspace = true
+clap.workspace = true
+parking_lot.workspace = true
+dirs.workspace = true
+hex.workspace = true
+crossbeam-channel.workspace = true
+winit.workspace = true
+raw-window-handle.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+opensky-mac.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-quartz-core.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "opensky-mac"
+description = "Minimal raw FFI + RAII helpers for CoreMedia / CoreVideo / VideoToolbox / CoreGraphics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "opensky-codec"
+description = "Hardware H.264/HEVC encode + decode via VideoToolbox (low-latency mode)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+opensky-protocol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+opensky-mac.workspace = true
+
+[dev-dependencies]
+opensky-mac.workspace = true
+opensky-capture.workspace = true

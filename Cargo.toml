@@ -1,0 +1,72 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mac",
+    "crates/protocol",
+    "crates/capture",
+    "crates/codec",
+    "crates/transport",
+    "crates/audio",
+    "crates/host",
+    "crates/client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.88"
+
+[workspace.dependencies]
+opensky-mac = { path = "crates/mac" }
+opensky-protocol = { path = "crates/protocol" }
+opensky-capture = { path = "crates/capture" }
+opensky-codec = { path = "crates/codec" }
+opensky-transport = { path = "crates/transport" }
+opensky-audio = { path = "crates/audio" }
+
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.13"
+ring = "0.17"
+clap = { version = "4", features = ["derive", "env"] }
+parking_lot = "0.12"
+libc = "0.2"
+crossbeam-channel = "0.5"
+hex = "0.4"
+dirs = "5"
+rand = "0.8"
+subtle = "2"
+rtrb = "0.3"
+cpal = "0.15"
+opus = "0.3"
+winit = "0.30"
+raw-window-handle = "0.6"
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = { version = "0.3", features = ["std"] }
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-graphics = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-app-kit = "0.3"
+objc2-quartz-core = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 1

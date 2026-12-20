@@ -1,0 +1,143 @@
+//! End-to-end transport tests over the loopback interface.
+
+use opensky_protocol::msg::{ClientMsg, Codec, HostMsg, StreamRequest};
+use opensky_protocol::reassembly::{Output, Reassembler};
+use opensky_protocol::wire::{parse_frame, FrameMeta};
+use opensky_transport::{connect, read_msg, server_endpoint, write_msg, Fingerprint, Identity, Tuning, VideoSender};
+
+fn meta() -> FrameMeta {
+    FrameMeta {
+        codec: Codec::H264,
+        width: 1280,
+        height: 720,
+        display_us: 1_000,
+        captured_delta_us: 10,
+        encode_start_delta_us: 20,
+        encode_end_delta_us: 30,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_connection_carries_frames_and_messages() {
+    let identity = Identity::generate().unwrap();
+    let tuning = Tuning::default();
+    let server = server_endpoint("127.0.0.1:0".parse().unwrap(), &identity, &tuning).unwrap();
+    let addr = server.local_addr().unwrap();
+
+    // Host side: answer a Hello, then send a large keyframe and a small P-frame.
+    let host_tuning = tuning.clone();
+    let host = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let hello: ClientMsg = read_msg(&mut recv).await.unwrap().unwrap();
+        assert!(matches!(hello, ClientMsg::Hello { ref token, .. } if token == "t0ken"));
+        write_msg(&mut send, &HostMsg::Pong { client_us: 1, host_us: 2 }).await.unwrap();
+
+        let sender = VideoSender::new(conn.clone(), host_tuning.datagram_send_buffer);
+        assert_eq!(sender.last_frame_id(), None);
+        let key: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let sent = sender.send(&meta(), true, &[&[0x67, 1, 2], &[0x68, 3]], &key).unwrap();
+        assert_eq!(sent.frame_id, 0);
+        assert!(sent.datagrams > 100, "200 kB must span many datagrams, got {}", sent.datagrams);
+        let p = vec![7u8; 900];
+        let sent = sender.send(&meta(), false, &[], &p).unwrap();
+        assert_eq!((sent.frame_id, sent.datagrams), (1, 1));
+        assert_eq!(sender.last_frame_id(), Some(1));
+        // Keep the connection up until the client is done.
+        let _ = read_msg::<ClientMsg>(&mut recv).await;
+        (key, p)
+    });
+
+    let (_endpoint, conn, seen) = connect(addr, Some(identity.fingerprint()), &tuning).await.unwrap();
+    assert_eq!(seen, identity.fingerprint());
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = ClientMsg::Hello {
+        version: opensky_protocol::PROTOCOL_VERSION,
+        token: "t0ken".into(),
+        client_name: "test".into(),
+        request: StreamRequest::default(),
+    };
+    write_msg(&mut send, &hello).await.unwrap();
+    assert_eq!(read_msg::<HostMsg>(&mut recv).await.unwrap(), Some(HostMsg::Pong { client_us: 1, host_us: 2 }));
+
+    let mut reasm = Reassembler::new(200_000);
+    let mut frames = Vec::new();
+    while frames.len() < 2 {
+        let dgram = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read_datagram())
+            .await
+            .expect("datagrams arrive on loopback")
+            .unwrap();
+        if let Some(Output::Frame { frame_id, keyframe, payload }) = reasm.push(&dgram, 0).unwrap() {
+            frames.push((frame_id, keyframe, payload));
+        }
+    }
+    write_msg(&mut send, &ClientMsg::Bye).await.unwrap();
+    let (key, p) = host.await.unwrap();
+
+    let (id0, key0, payload0) = &frames[0];
+    assert_eq!((*id0, *key0), (0, true));
+    let parsed = parse_frame(payload0).unwrap();
+    assert_eq!(parsed.meta, meta());
+    assert_eq!(parsed.param_sets, vec![&[0x67u8, 1, 2][..], &[0x68u8, 3][..]]);
+    assert_eq!(parsed.data, &key[..]);
+
+    let (id1, key1, payload1) = &frames[1];
+    assert_eq!((*id1, *key1), (1, false));
+    let parsed = parse_frame(payload1).unwrap();
+    assert!(parsed.param_sets.is_empty());
+    assert_eq!(parsed.data, &p[..]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_fingerprint_is_refused() {
+    let identity = Identity::generate().unwrap();
+    let tuning = Tuning::default();
+    let server = server_endpoint("127.0.0.1:0".parse().unwrap(), &identity, &tuning).unwrap();
+    let addr = server.local_addr().unwrap();
+    let host = tokio::spawn(async move {
+        // The handshake must fail on the server side too.
+        match server.accept().await {
+            Some(incoming) => incoming.await.is_err(),
+            None => true,
+        }
+    });
+
+    let other = Identity::generate().unwrap();
+    let err = connect(addr, Some(other.fingerprint()), &tuning).await.map(|_| ()).expect_err("must not connect");
+    let text = format!("{err:#}");
+    assert!(text.contains("does not match the pinned fingerprint"), "{text}");
+    assert!(text.contains(&identity.fingerprint().to_hex()), "reports what the host presented");
+    assert!(host.await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trust_on_first_use_reports_the_fingerprint() {
+    let identity = Identity::generate().unwrap();
+    let tuning = Tuning::default();
+    let server = server_endpoint("127.0.0.1:0".parse().unwrap(), &identity, &tuning).unwrap();
+    let addr = server.local_addr().unwrap();
+    let host = tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() });
+    let (_ep, _conn, seen): (_, _, Fingerprint) = connect(addr, None, &tuning).await.unwrap();
+    assert_eq!(seen, identity.fingerprint());
+    drop(host.await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_message_is_rejected() {
+    let identity = Identity::generate().unwrap();
+    let tuning = Tuning::default();
+    let server = server_endpoint("127.0.0.1:0".parse().unwrap(), &identity, &tuning).unwrap();
+    let addr = server.local_addr().unwrap();
+    let host = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let (_send, mut recv) = conn.accept_bi().await.unwrap();
+        read_msg::<ClientMsg>(&mut recv).await
+    });
+    let (_ep, conn, _) = connect(addr, Some(identity.fingerprint()), &tuning).await.unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    // Claim a 1 GiB message.
+    send.write_all(&(1u32 << 30).to_le_bytes()).await.unwrap();
+    send.write_all(&[0u8; 16]).await.unwrap();
+    let result = host.await.unwrap();
+    assert!(matches!(result, Err(opensky_transport::FramingError::TooLarge(_))), "{result:?}");
+}

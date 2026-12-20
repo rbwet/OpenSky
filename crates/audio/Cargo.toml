@@ -1,0 +1,14 @@
+[package]
+name = "opensky-audio"
+description = "Low-latency mic capture / playback with Opus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+cpal.workspace = true
+opus.workspace = true
+rtrb.workspace = true
