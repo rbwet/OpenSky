@@ -42,7 +42,7 @@ async fn pinned_connection_carries_frames_and_messages() {
         // reported as such (not as transient congestion), nothing is queued
         // and no frame id is consumed.
         let huge = vec![0u8; host_tuning.datagram_send_buffer + 1];
-        let err = sender.send(&meta(), true, &[&[0x67, 1], &[0x68, 2]], &huge).unwrap_err();
+        let err = sender.send(&meta(), true, &[&[0x67, 1, 2, 3], &[0x68, 2]], &huge).unwrap_err();
         assert!(matches!(err, opensky_transport::SendError::ExceedsCapacity { .. }), "{err}");
         assert!(err.nothing_sent());
         assert_eq!(monitor.last_frame_id(), None);
@@ -50,7 +50,7 @@ async fn pinned_connection_carries_frames_and_messages() {
 
         let key: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
         let key: Vec<u8> = [&(key.len() as u32 - 4).to_be_bytes()[..], &[0x65], &key[5..]].concat();
-        let sent = sender.send(&meta(), true, &[&[0x67, 1, 2], &[0x68, 3]], &key).unwrap();
+        let sent = sender.send(&meta(), true, &[&[0x67, 1, 2, 3], &[0x68, 3]], &key).unwrap();
         assert_eq!(sent.frame_id, 0);
         assert!(sent.datagrams > 100, "200 kB must span many datagrams, got {}", sent.datagrams);
         let p: Vec<u8> = [&896u32.to_be_bytes()[..], &[0x41], &[7u8; 895]].concat();
@@ -99,7 +99,7 @@ async fn pinned_connection_carries_frames_and_messages() {
     assert_eq!((*id0, *key0), (0, true));
     let parsed = parse_frame(payload0).unwrap();
     assert_eq!(parsed.meta, meta());
-    assert_eq!(parsed.param_sets, vec![&[0x67u8, 1, 2][..], &[0x68u8, 3][..]]);
+    assert_eq!(parsed.param_sets, vec![&[0x67u8, 1, 2, 3][..], &[0x68u8, 3][..]]);
     assert_eq!(parsed.data, &key[..]);
 
     let (id1, key1, payload1) = &frames[1];
@@ -163,61 +163,94 @@ async fn oversized_message_is_rejected() {
     assert!(matches!(result, Err(opensky_transport::FramingError::TooLarge(_))), "{result:?}");
 }
 
-/// When the queue cannot take a whole frame, the frame is refused outright
-/// rather than letting QUIC evict older datagrams (possibly its own fragments).
+/// Admission control under sustained pressure: the host offers frames far
+/// faster than a small send queue can drain. Some are refused — and every frame
+/// that was *accepted* must reach the client complete. If admission ever let a
+/// frame in that did not fit, QUIC would evict older queued datagrams and an
+/// accepted frame would arrive with fragments missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frame_that_does_not_fit_right_now_is_refused_whole() {
+async fn accepted_frames_are_never_evicted_under_pressure() {
+    const FRAMES: u32 = 40;
+    const FRAME_LEN: usize = 30_000;
     let identity = Identity::generate().unwrap();
-    // A small queue so it is easy to fill.
-    let tuning = Tuning { datagram_send_buffer: 64 * 1024, ..Tuning::default() };
+    // A queue with room for just two frames. Offering frames back to back
+    // (microseconds apart) outruns any drain, so the third is refused.
+    let tuning = Tuning { datagram_send_buffer: 72 * 1024, ..Tuning::default() };
     let server = server_endpoint("127.0.0.1:0".parse().unwrap(), &identity, &tuning).unwrap();
     let addr = server.local_addr().unwrap();
+
+    /// A keyframe whose content identifies it: every slice byte is `seed`.
+    fn frame(seed: u8) -> Vec<u8> {
+        [&(FRAME_LEN as u32 - 4).to_be_bytes()[..], &[0x65], &vec![seed; FRAME_LEN - 5]].concat()
+    }
+
     let client_tuning = tuning.clone();
-    // The client never reads datagrams; it only keeps the connection open.
+    let pin = identity.fingerprint();
     let client = tokio::spawn(async move {
-        let (_ep, conn, _) = connect(addr, Some(identity.fingerprint()), &client_tuning).await.unwrap();
-        conn.closed().await;
+        let (_ep, conn, _) = connect(addr, Some(pin), &client_tuning).await.unwrap();
+        // A generous stall deadline: this test is about eviction, not timing.
+        let mut reasm = Reassembler::new(5_000_000, 5_000_000, 0);
+        let mut delivered: Vec<(u32, Vec<u8>)> = Vec::new();
+        while let Ok(dgram) = conn.read_datagram().await {
+            if let Some(Output::Frame { frame_id, payload, .. }) = reasm.push(&dgram, 0).unwrap() {
+                delivered.push((frame_id, payload));
+            }
+        }
+        (delivered, reasm.stats())
     });
 
     let conn = server.accept().await.unwrap().await.unwrap();
     let (mut sender, monitor) = VideoSender::new(conn.clone());
-    let frame = |len: usize, idr: bool| -> Vec<u8> {
-        [&(len as u32 - 4).to_be_bytes()[..], &[if idr { 0x65 } else { 0x41 }], &vec![3u8; len - 5]].concat()
-    };
-
-    // Queue frames faster than they can possibly drain until one is refused.
-    let big = frame(40_000, true);
-    let mut accepted = 0u32;
-    let refusal = loop {
-        match sender.send(&meta(), true, &[&[0x67, 1], &[0x68, 2]], &big) {
+    let mut accepted: Vec<(u32, u8)> = Vec::new();
+    let mut refusals = 0u32;
+    let mut offered = 0u32;
+    let mut peak_backlog = 0usize;
+    // Keep going until enough frames got through *and* refusal was exercised.
+    while (accepted.len() as u32) < FRAMES || refusals == 0 {
+        let seed = (offered % 251) as u8;
+        offered += 1;
+        assert!(offered < 100_000, "accepted {}, refused {refusals} after {offered} offers", accepted.len());
+        match sender.send(&meta(), true, &[&[0x67, 1, 2, 3], &[0x68, 2]], &frame(seed)) {
             Ok(sent) => {
-                assert_eq!(sent.frame_id, accepted, "ids are consecutive");
-                accepted += 1;
-                assert!(accepted < 1_000, "the queue never filled");
+                assert_eq!(sent.frame_id, accepted.len() as u32, "refused frames consume no ids");
+                accepted.push((sent.frame_id, seed));
+                peak_backlog = peak_backlog.max(monitor.backlog());
             }
-            Err(e) => break e,
+            Err(e) => {
+                assert!(matches!(e, opensky_transport::SendError::WouldOverflow { .. }), "{e}");
+                assert!(e.nothing_sent());
+                refusals += 1;
+                // Give the queue a moment to drain, then offer the next frame.
+                tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+            }
         }
-    };
-    assert!(matches!(refusal, opensky_transport::SendError::WouldOverflow { .. }), "{refusal}");
-    assert!(refusal.nothing_sent());
-    assert!(accepted >= 1);
-    // The refused frame consumed no id: the next accepted frame continues the sequence.
-    assert_eq!(monitor.last_frame_id(), Some(accepted - 1));
-    assert!(monitor.backlog() <= monitor.capacity(), "admission never overfills the queue");
+    }
+    assert!(peak_backlog > FRAME_LEN, "more than one frame was queued at once (peak backlog {peak_backlog})");
+    let frames = accepted.len() as u32;
 
-    // Once the backlog drains, the same frame is accepted with the next id.
+    // Let everything reach the client, then close so its read loop ends.
     let mut waited = 0;
-    while monitor.backlog() != 0 && waited < 400 {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    while monitor.backlog() != 0 && waited < 1_000 {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         waited += 1;
     }
-    let sent = sender.send(&meta(), true, &[&[0x67, 1], &[0x68, 2]], &big).unwrap();
-    assert_eq!(sent.frame_id, accepted);
-
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     conn.close(0u32.into(), b"done");
-    let _ = client.await;
+    let (delivered, stats) = client.await.unwrap();
+
+    // Every accepted frame arrived, whole, with the content it was sent with.
+    assert_eq!(delivered.len(), accepted.len(), "accepted {} frames but {} arrived intact ({stats:?})", accepted.len(), delivered.len());
+    for ((id, payload), (sent_id, seed)) in delivered.iter().zip(&accepted) {
+        assert_eq!(id, sent_id);
+        let parsed = parse_frame(payload).unwrap();
+        assert_eq!(parsed.data.len(), FRAME_LEN);
+        assert!(parsed.data[5..].iter().all(|b| b == seed), "frame {id} carries another frame's bytes");
+    }
+    assert_eq!(stats.frames_lost, 0);
+    assert_eq!(stats.fragments_invalid, 0);
+
     // After close, sends fail cleanly without consuming ids.
-    let err = sender.send(&meta(), false, &[], &frame(100, false)).unwrap_err();
+    let err = sender.send(&meta(), false, &[], &[0, 0, 0, 2, 0x41, 1]).unwrap_err();
     assert!(matches!(err, opensky_transport::SendError::Unavailable), "{err}");
-    assert_eq!(monitor.last_frame_id(), Some(accepted));
+    assert_eq!(monitor.last_frame_id(), Some(frames - 1));
 }

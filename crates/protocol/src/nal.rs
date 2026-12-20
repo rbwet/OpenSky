@@ -45,7 +45,12 @@ enum Kind {
     Other,
 }
 
-/// Classifies a NAL unit, or `None` if its header is invalid for `codec`.
+/// Classifies a NAL unit, or `None` if it is not acceptable for `codec`.
+///
+/// This is deliberately an allow-list. A NAL is rejected if its header breaks a
+/// mandatory rule of the codec, if it is a type this pipeline never produces
+/// (data partitioning, scalable/multiview slice extensions, reserved types), or
+/// if a slice or parameter set consists of nothing but its header.
 fn classify(codec: Codec, nal: &[u8]) -> Option<Kind> {
     match codec {
         Codec::H264 => {
@@ -53,25 +58,49 @@ fn classify(codec: Codec, nal: &[u8]) -> Option<Kind> {
             if header & 0x80 != 0 {
                 return None; // forbidden_zero_bit
             }
-            Some(match header & 0x1F {
-                5 => Kind::RandomAccessSlice,  // IDR
-                1..=4 => Kind::DependentSlice, // non-IDR slice / data partitions
-                7 | 8 | 13 | 15 => Kind::ParameterSet,
-                0 => return None,
-                _ => Kind::Other,
-            })
+            let ref_idc = (header >> 5) & 0x03;
+            let has_payload = nal.len() > 1;
+            match header & 0x1F {
+                // IDR slice. nal_ref_idc must be non-zero for an IDR picture.
+                5 if ref_idc != 0 && has_payload => Some(Kind::RandomAccessSlice),
+                // Non-IDR slice.
+                1 if has_payload => Some(Kind::DependentSlice),
+                // SPS: profile_idc, constraint flags and level_idc at minimum.
+                7 if ref_idc != 0 && nal.len() >= 4 => Some(Kind::ParameterSet),
+                // PPS, SPS extension, subset SPS.
+                8 if ref_idc != 0 && has_payload => Some(Kind::ParameterSet),
+                13 | 15 if has_payload => Some(Kind::ParameterSet),
+                // SEI, access unit delimiter, end of sequence/stream, filler.
+                6 | 9 | 10 | 11 | 12 => Some(Kind::Other),
+                // Everything else: header-only slices/sets, data partitions
+                // (2-4), slice extensions (14, 20, 21), auxiliary slices (19),
+                // reserved and unspecified types.
+                _ => None,
+            }
         }
         Codec::Hevc => {
             if nal.len() < 2 || nal[0] & 0x80 != 0 {
                 return None;
             }
-            Some(match (nal[0] >> 1) & 0x3F {
-                16..=21 => Kind::RandomAccessSlice, // BLA, IDR, CRA
-                0..=9 => Kind::DependentSlice,      // trailing / leading pictures
-                32..=34 => Kind::ParameterSet,      // VPS, SPS, PPS
-                10..=15 | 22..=31 => return None,   // reserved VCL types
-                _ => Kind::Other,
-            })
+            // nuh_temporal_id_plus1 is never zero in a valid NAL header.
+            let temporal_id_plus1 = nal[1] & 0x07;
+            if temporal_id_plus1 == 0 {
+                return None;
+            }
+            let has_payload = nal.len() > 2;
+            match (nal[0] >> 1) & 0x3F {
+                // IRAP pictures (BLA, IDR, CRA) are always in temporal layer 0.
+                16..=21 if temporal_id_plus1 == 1 && has_payload => Some(Kind::RandomAccessSlice),
+                // Trailing and leading pictures.
+                0..=9 if has_payload => Some(Kind::DependentSlice),
+                // VPS and SPS are always in temporal layer 0.
+                32 | 33 if temporal_id_plus1 == 1 && has_payload => Some(Kind::ParameterSet),
+                34 if has_payload => Some(Kind::ParameterSet), // PPS
+                // AUD, end of sequence/bitstream, filler, prefix/suffix SEI.
+                35..=40 => Some(Kind::Other),
+                // Header-only slices/sets, reserved and unspecified types.
+                _ => None,
+            }
         }
     }
 }
@@ -220,6 +249,62 @@ mod tests {
         assert_ne!(inspect(Codec::Hevc, &[SPS, PPS], &avcc(&[H_IDR])), Verdict::Keyframe);
     }
 
+    /// A NAL that is only a header is not a picture or a parameter set, however
+    /// correct its type bits and framing are.
+    #[test]
+    fn header_only_nals_are_not_accepted() {
+        // The exact case from review: one-byte SPS, PPS and IDR.
+        assert_eq!(inspect(Codec::H264, &[&[0x67], &[0x68]], &[0, 0, 0, 1, 0x65]), Verdict::Malformed);
+        // Genuine parameter sets do not rescue a payloadless IDR...
+        assert_eq!(inspect(Codec::H264, &[SPS, PPS], &avcc(&[&[0x65]])), Verdict::Malformed);
+        // ...and a real IDR is not a keyframe with payloadless or truncated sets.
+        assert_eq!(inspect(Codec::H264, &[&[0x67], PPS], &avcc(&[IDR])), Verdict::Malformed);
+        assert_eq!(inspect(Codec::H264, &[&[0x67, 0x64, 0x00], PPS], &avcc(&[IDR])), Verdict::Malformed, "SPS too short");
+        assert_eq!(inspect(Codec::H264, &[SPS, &[0x68]], &avcc(&[IDR])), Verdict::Malformed);
+        assert_eq!(inspect(Codec::H264, &[], &avcc(&[&[0x41]])), Verdict::Malformed, "payloadless P slice");
+        // HEVC: two header bytes and nothing else.
+        assert_eq!(inspect(Codec::Hevc, &[H_VPS, H_SPS, H_PPS], &avcc(&[&[19 << 1, 1]])), Verdict::Malformed);
+        assert_eq!(inspect(Codec::Hevc, &[&[32 << 1, 1], H_SPS, H_PPS], &avcc(&[H_IDR])), Verdict::Malformed);
+    }
+
+    #[test]
+    fn mandatory_header_rules_are_enforced() {
+        // H.264: an IDR slice, SPS or PPS with nal_ref_idc == 0 is invalid.
+        assert_eq!(inspect(Codec::H264, &[SPS, PPS], &avcc(&[&[0x05, 0x88, 0x80]])), Verdict::Malformed);
+        assert_eq!(inspect(Codec::H264, &[&[0x07, 0x64, 0x00, 0x1f], PPS], &avcc(&[IDR])), Verdict::Malformed);
+        assert_eq!(inspect(Codec::H264, &[SPS, &[0x08, 0xee]], &avcc(&[IDR])), Verdict::Malformed);
+        // HEVC: nuh_temporal_id_plus1 == 0 is forbidden everywhere.
+        assert_eq!(inspect(Codec::Hevc, &[H_VPS, H_SPS, H_PPS], &avcc(&[&[19 << 1, 0, 0xaf]])), Verdict::Malformed);
+        assert_eq!(inspect(Codec::Hevc, &[&[32 << 1, 0, 0x0c], H_SPS, H_PPS], &avcc(&[H_IDR])), Verdict::Malformed);
+        assert_eq!(inspect(Codec::Hevc, &[], &avcc(&[&[1 << 1, 0, 0xd0]])), Verdict::Malformed);
+        // HEVC: an IRAP picture (or VPS/SPS) outside temporal layer 0 is invalid.
+        assert_eq!(inspect(Codec::Hevc, &[H_VPS, H_SPS, H_PPS], &avcc(&[&[19 << 1, 2, 0xaf]])), Verdict::Malformed);
+        assert_eq!(inspect(Codec::Hevc, &[H_VPS, &[33 << 1, 3, 0x01], H_PPS], &avcc(&[H_IDR])), Verdict::Malformed);
+        // A trailing picture in a higher temporal layer is fine.
+        assert_eq!(inspect(Codec::Hevc, &[], &avcc(&[&[1 << 1, 2, 0xd0]])), Verdict::Dependent);
+    }
+
+    /// Slice types this pipeline never produces are rejected, not waved
+    /// through as harmless non-picture NALs.
+    #[test]
+    fn unsupported_slice_types_are_rejected() {
+        for unsupported in [2u8, 3, 4, 14, 19, 20, 21, 0, 16, 24, 31] {
+            let nal = [0x60 | unsupported, 0x88, 0x80];
+            assert_eq!(inspect(Codec::H264, &[SPS, PPS], &avcc(&[IDR, &nal])), Verdict::Malformed, "H.264 type {unsupported}");
+        }
+        for unsupported in [10u8, 15, 22, 23, 24, 31, 41, 47, 48, 63] {
+            let nal = [unsupported << 1, 1, 0xaf];
+            assert_eq!(inspect(Codec::Hevc, &[H_VPS, H_SPS, H_PPS], &avcc(&[H_IDR, &nal])), Verdict::Malformed, "HEVC type {unsupported}");
+        }
+        // The genuinely harmless ones still pass.
+        let aud: &[u8] = &[0x09, 0xf0];
+        let filler: &[u8] = &[0x0c, 0xff];
+        assert_eq!(inspect(Codec::H264, &[SPS, PPS], &avcc(&[aud, SEI, IDR, filler])), Verdict::Keyframe);
+        let h_sei: &[u8] = &[39 << 1, 1, 0x01];
+        let h_aud: &[u8] = &[35 << 1, 1, 0x50];
+        assert_eq!(inspect(Codec::Hevc, &[H_VPS, H_SPS, H_PPS], &avcc(&[h_aud, h_sei, H_IDR])), Verdict::Keyframe);
+    }
+
     #[test]
     fn hevc_keyframes() {
         assert_eq!(inspect(Codec::Hevc, &[H_VPS, H_SPS, H_PPS], &avcc(&[H_IDR])), Verdict::Keyframe);
@@ -233,9 +318,9 @@ mod tests {
         assert_eq!(inspect(Codec::H264, &[SPS, PPS], &[]), Verdict::Malformed, "empty");
         assert_eq!(inspect(Codec::H264, &[SPS, PPS], &[0, 0, 0, 9, 0x65]), Verdict::Malformed, "length overruns");
         assert_eq!(inspect(Codec::H264, &[SPS, PPS], &avcc(&[SEI])), Verdict::Malformed, "no picture data");
-        assert_eq!(inspect(Codec::H264, &[SPS, PPS], &avcc(&[&[0xE5, 1]])), Verdict::Malformed, "forbidden bit set");
+        assert_eq!(inspect(Codec::H264, &[SPS, PPS], &avcc(&[&[0xE5, 1, 2]])), Verdict::Malformed, "forbidden bit set");
         assert_eq!(inspect(Codec::H264, &[], &[0xFF; 40]), Verdict::Malformed, "garbage");
         assert_eq!(inspect(Codec::Hevc, &[], &avcc(&[&[19 << 1]])), Verdict::Malformed, "one-byte HEVC NAL");
-        assert_eq!(inspect(Codec::Hevc, &[], &avcc(&[&[12 << 1, 1]])), Verdict::Malformed, "reserved VCL type");
+        assert_eq!(inspect(Codec::Hevc, &[], &avcc(&[&[12 << 1, 1, 0xaf]])), Verdict::Malformed, "reserved VCL type");
     }
 }

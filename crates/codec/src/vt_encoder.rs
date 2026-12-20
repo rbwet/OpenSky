@@ -15,7 +15,7 @@ use opensky_protocol::clock::now_us;
 use opensky_protocol::msg::Codec;
 use parking_lot::Mutex;
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeError {
@@ -141,9 +141,6 @@ struct CallbackCtx {
     failed: AtomicU64,
     last_error: AtomicU32,
     gate: ChainGate,
-    /// Last presentation timestamp submitted; VideoToolbox requires them to
-    /// increase strictly.
-    last_pts_us: AtomicI64,
 }
 
 impl CallbackCtx {
@@ -162,6 +159,11 @@ pub struct Encoder {
     config: EncoderConfig,
     low_latency_rc: bool,
     hardware: Option<bool>,
+    /// Serialises submissions and holds the last presentation timestamp
+    /// submitted. VideoToolbox requires timestamps to increase strictly *in
+    /// submission order*, so assigning one and submitting the frame have to be
+    /// a single critical section.
+    submit: Mutex<i64>,
 }
 
 // The session is thread-safe for the calls we make (encode from one thread,
@@ -193,7 +195,6 @@ impl Encoder {
             failed: AtomicU64::new(0),
             last_error: AtomicU32::new(0),
             gate: ChainGate::default(),
-            last_pts_us: AtomicI64::new(i64::MIN),
         }));
 
         let codec_type = match config.codec {
@@ -252,7 +253,7 @@ impl Encoder {
         // A session created with RequireHardwareAcceleratedVideoEncoder is
         // hardware by construction, even where the property below is unreadable.
         let hardware = required_hw.then_some(true);
-        let mut enc = Encoder { session, ctx, config, low_latency_rc, hardware };
+        let mut enc = Encoder { session, ctx, config, low_latency_rc, hardware, submit: Mutex::new(i64::MIN) };
         enc.configure();
         let rc = unsafe { VTCompressionSessionPrepareToEncodeFrames(enc.session.as_mut_ptr()) };
         if rc != 0 {
@@ -346,23 +347,27 @@ impl Encoder {
     /// Submits a frame; the result arrives through the output callback. Never
     /// copies pixels.
     ///
-    /// With zero frames of encoder delay configured, VideoToolbox may hold this
-    /// call until the frame has been emitted (a few milliseconds), so call it
-    /// from a dedicated thread, never from the capture callback.
+    /// VideoToolbox may hold this call until the frame has been emitted (a few
+    /// milliseconds, measured with low-latency rate control), so call it from
+    /// a dedicated thread, never from the capture callback. Submissions are
+    /// serialised: a second caller waits for the first.
     ///
     /// If an earlier output was lost locally (see [`Encoder::chain_broken`]) the
     /// frame is encoded as a keyframe regardless of `force_keyframe`.
     pub fn encode(&self, frame: &PixelBuffer, mut times: FrameTimes, force_keyframe: bool) -> Result<(), EncodeError> {
+        // Held across the VideoToolbox call: timestamp assignment and submission
+        // are one critical section, so concurrent callers cannot submit out of
+        // timestamp order. (OpenSky has a single encoder thread, so this lock
+        // is never contended; it is here so the API cannot be misused.)
+        let mut last_pts = self.submit.lock();
         let force_keyframe = force_keyframe || self.chain_broken();
         times.encode_start_us = now_us();
         // VideoToolbox requires strictly increasing presentation timestamps.
         // A frame that is submitted again (to produce a keyframe from a static
         // screen) or that carries a repeated capture time is nudged forward;
         // `times.display_us` itself is left alone for latency accounting.
-        // `encode` is called from one thread, so a plain load/store suffices.
-        let ctx = unsafe { &*self.ctx };
-        let pts_us = (times.display_us.min(i64::MAX as u64) as i64).max(ctx.last_pts_us.load(Ordering::Relaxed).saturating_add(1));
-        ctx.last_pts_us.store(pts_us, Ordering::Relaxed);
+        let pts_us = (times.display_us.min(i64::MAX as u64 / 2) as i64).max(last_pts.saturating_add(1));
+        *last_pts = pts_us;
         let refcon = Box::into_raw(Box::new(times));
         let props = if force_keyframe {
             let mut d = CfDict::new();

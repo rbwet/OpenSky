@@ -82,6 +82,17 @@ impl RateController {
         Decision { bitrate_bps: self.bps, fps: self.fps }
     }
 
+    /// The encoder produced a frame too large to send at all. Halve the bitrate
+    /// immediately (no hold-off): retrying at the same size cannot succeed.
+    pub fn frame_too_large(&mut self, now_us: u64) -> Option<Decision> {
+        let before = self.current();
+        self.probing = false;
+        self.last_decrease_us = now_us;
+        self.bps = (self.bps / 2).max(self.cfg.min_bps);
+        let after = self.current();
+        (after != before).then_some(after)
+    }
+
     /// Feeds one interval's measurements; returns the new target if it changed.
     pub fn update(&mut self, s: &Sample) -> Option<Decision> {
         let before = self.current();
@@ -260,6 +271,17 @@ mod tests {
         }
         assert_eq!(rc.current().fps, 60);
         assert!(rc.current().bitrate_bps > 500_000);
+    }
+
+    #[test]
+    fn oversized_frame_halves_immediately_even_inside_the_hold() {
+        let mut rc = RateController::new(cfg());
+        let s = Sample { backlog_bytes: 400_000, ..healthy(&rc, 1_000_000) };
+        rc.update(&s); // 6.0 -> 3.6 Mbps, starts the hold-off
+        assert_eq!(rc.frame_too_large(1_050_000).unwrap().bitrate_bps, 1_800_000);
+        assert_eq!(rc.frame_too_large(1_060_000).unwrap().bitrate_bps, 900_000);
+        assert_eq!(rc.frame_too_large(1_070_000).unwrap().bitrate_bps, 500_000, "clamped to the floor");
+        assert_eq!(rc.frame_too_large(1_080_000), None);
     }
 
     #[test]

@@ -425,7 +425,11 @@ mod tests {
 
     fn split(id: u32, key: bool, body: &[u8]) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        fragment_frame(id, key, &[body], FragHeader::LEN + 100, |d| out.push(d)).unwrap();
+        fragment_frame(id, key, &[body], FragHeader::LEN + 100, |d| {
+            out.push(d);
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
         out
     }
 
@@ -786,6 +790,39 @@ mod tests {
         let (k4, kb) = frags(4, true, 300);
         assert_eq!(feed_at(&mut r, &k4, 40), vec![frame(4, true, kb)]);
         assert_eq!(r.stats().frames_delivered, 2);
+    }
+
+    /// A "keyframe" whose NAL units are nothing but headers has valid framing
+    /// and the right type bits, but there is no picture in it. Recovery must
+    /// not be declared, and the request timer has to keep running.
+    #[test]
+    fn header_only_keyframe_leaves_recovery_pending() {
+        let mut r = new();
+        let (k, _) = frags(0, true, 300);
+        feed(&mut r, &k);
+        assert_eq!(r.decoder_failed(1_000), Some(Output::NeedKeyframe));
+
+        let mut hollow = Vec::new();
+        write_frame_prefix(&meta(Codec::H264), &[&[0x67], &[0x68]], &mut hollow);
+        hollow.extend_from_slice(&[0, 0, 0, 1, 0x65]);
+        assert_eq!(feed_at(&mut r, &split(1, true, &hollow), 2_000), vec![]);
+        assert!(r.waiting_for_keyframe(), "a hollow keyframe heals nothing");
+        assert_eq!(r.last_delivered(), Some(0));
+
+        // The retry timer was not reset by it: the next request goes out on schedule.
+        assert_eq!(r.poll(1_000 + RETRY - 1), None);
+        assert_eq!(r.poll(1_000 + RETRY), Some(Output::NeedKeyframe));
+
+        // Same for HEVC with an invalid (zero) temporal id in the IDR header.
+        let mut bad_hevc = Vec::new();
+        write_frame_prefix(&meta(Codec::Hevc), &[&[32 << 1, 1, 9], &[33 << 1, 1, 9], &[34 << 1, 1, 9]], &mut bad_hevc);
+        bad_hevc.extend_from_slice(&[0, 0, 0, 3, 19 << 1, 0, 0xaf]);
+        assert_eq!(feed_at(&mut r, &split(2, true, &bad_hevc), 1_000 + RETRY + 10), vec![]);
+        assert!(r.waiting_for_keyframe());
+
+        let (k3, kb) = frags(3, true, 300);
+        assert_eq!(feed_at(&mut r, &k3, 1_000 + RETRY + 20), vec![frame(3, true, kb)]);
+        assert!(!r.waiting_for_keyframe());
     }
 
     /// The reverse mislabelling: a real keyframe sent with the keyframe flag

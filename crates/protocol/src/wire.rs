@@ -10,6 +10,7 @@
 //! (each NAL unit prefixed by its 4-byte big-endian length).
 
 use crate::msg::Codec;
+use std::ops::ControlFlow;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;
@@ -97,14 +98,18 @@ impl FragHeader {
 /// Splits `parts` (logically concatenated) into fragments of at most
 /// `max_datagram` bytes and hands each finished datagram to `emit`.
 ///
-/// Returns the number of datagrams produced, or `None` if the frame cannot be
-/// represented (datagram budget too small, or the frame is absurdly large).
+/// `emit` may return `ControlFlow::Break` to stop early (e.g. the connection
+/// died); no further fragments are built after that.
+///
+/// Returns the number of fragments the frame consists of, or `None` if the
+/// frame cannot be represented (datagram budget too small, or the frame is
+/// absurdly large).
 pub fn fragment_frame(
     frame_id: u32,
     keyframe: bool,
     parts: &[&[u8]],
     max_datagram: usize,
-    mut emit: impl FnMut(Vec<u8>),
+    mut emit: impl FnMut(Vec<u8>) -> ControlFlow<()>,
 ) -> Option<usize> {
     let total: usize = parts.iter().map(|p| p.len()).sum();
     if total == 0 || total > MAX_FRAME_BYTES || max_datagram <= FragHeader::LEN {
@@ -139,7 +144,9 @@ pub fn fragment_frame(
             }
         }
         remaining -= this;
-        emit(dgram);
+        if emit(dgram).is_break() {
+            break;
+        }
     }
     Some(count)
 }
@@ -338,7 +345,11 @@ mod tests {
         let a: Vec<u8> = (0..100u8).collect();
         let b: Vec<u8> = (100..250u8).collect();
         let mut dgrams = Vec::new();
-        let n = fragment_frame(7, true, &[&a, &b], FragHeader::LEN + 64, |d| dgrams.push(d)).unwrap();
+        let n = fragment_frame(7, true, &[&a, &b], FragHeader::LEN + 64, |d| {
+            dgrams.push(d);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
         assert_eq!(n, 4); // 250 bytes / 64
         assert_eq!(dgrams.len(), 4);
 
@@ -355,6 +366,18 @@ mod tests {
         }
         let expect: Vec<u8> = (0..250u8).collect();
         assert_eq!(joined, expect);
+    }
+
+    #[test]
+    fn fragmenting_stops_when_the_sink_says_so() {
+        let body = vec![9u8; 1_000];
+        let mut built = 0;
+        let n = fragment_frame(3, false, &[&body], FragHeader::LEN + 100, |_| {
+            built += 1;
+            if built == 2 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        });
+        assert_eq!(n, Some(10), "still reports how many fragments the frame has");
+        assert_eq!(built, 2, "but builds none after the sink breaks");
     }
 
     #[test]
@@ -392,6 +415,7 @@ mod tests {
                 first = Some(d.clone());
             }
             last = Some(d);
+            ControlFlow::Continue(())
         })
         .unwrap();
         assert_eq!(n, MAX_FRAME_BYTES.div_ceil(frag_size));
@@ -399,7 +423,7 @@ mod tests {
         assert!(FragHeader::parse(&last.unwrap()).is_ok());
         // One byte more is refused by the sender...
         let too_big = vec![0u8; MAX_FRAME_BYTES + 1];
-        assert_eq!(fragment_frame(1, false, &[&too_big], FragHeader::LEN + frag_size, |_| {}), None);
+        assert_eq!(fragment_frame(1, false, &[&too_big], FragHeader::LEN + frag_size, |_| ControlFlow::Continue(())), None);
         // ...and a header describing a larger frame is refused by the receiver.
         let mut d = vec![0u8; FragHeader::LEN + frag_size];
         let count = (MAX_FRAME_BYTES / frag_size + 2) as u16;

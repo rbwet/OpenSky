@@ -12,11 +12,15 @@
 
 mod framing;
 mod identity;
+#[cfg(unix)]
+mod secret;
 mod tls;
 mod video;
 
 pub use framing::{read_msg, write_msg, FramingError};
-pub use identity::{install_secret_file, parse_fingerprint, read_secret_file, Fingerprint, Identity};
+pub use identity::{parse_fingerprint, Fingerprint, Identity};
+#[cfg(unix)]
+pub use secret::PrivateDir;
 pub use tls::{client_config, server_config, transport_config, CongestionControl, PinnedServer, Tuning};
 pub use video::{SendError, SendMonitor, SentFrame, VideoSender};
 

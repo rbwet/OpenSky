@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use opensky_protocol::wire::{fragment_frame, write_frame_prefix, FragHeader, FrameMeta, MAX_FRAME_BYTES};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -146,16 +147,18 @@ impl VideoSender {
         let mut sent = 0usize;
         let mut failed = false;
         let count = fragment_frame(frame_id, keyframe, &[&prefix, data], max, |dgram| {
-            if failed {
-                return;
-            }
             let len = dgram.len();
             match conn.send_datagram(Bytes::from(dgram)) {
                 Ok(()) => {
                     bytes += len;
                     sent += 1;
+                    ControlFlow::Continue(())
                 }
-                Err(_) => failed = true,
+                Err(_) => {
+                    // The connection is gone: do not build the remaining fragments.
+                    failed = true;
+                    ControlFlow::Break(())
+                }
             }
         })
         .ok_or(SendError::Unfragmentable(total))?;
