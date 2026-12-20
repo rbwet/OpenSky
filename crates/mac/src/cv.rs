@@ -1,6 +1,7 @@
-//! CoreVideo pixel buffers. A `PixelBuffer` is a retained `CVPixelBufferRef`; for
-//! every buffer OpenSky handles it is IOSurface-backed, so passing one between
-//! capture, encoder, decoder and the compositor never copies pixels.
+//! CoreVideo pixel buffers. A `PixelBuffer` is a retained, **immutable**
+//! `CVPixelBufferRef`; for every buffer OpenSky handles it is IOSurface-backed,
+//! so passing one between capture, encoder, decoder and the compositor never
+//! copies pixels. Pixels can only be written through [`WritablePixelBuffer`].
 
 use crate::cf::*;
 use std::ffi::c_void;
@@ -140,34 +141,28 @@ impl PixelBuffer {
         }
     }
 
-    /// Locks the buffer and hands each plane to `f` as `(plane_index, bytes, stride,
-    /// width, height)`. Intended for tests and the synthetic source only — the
-    /// real pipeline never touches pixels on the CPU.
-    pub fn with_planes_mut<R>(&self, f: impl FnOnce(&mut [PlaneMut<'_>]) -> R) -> Option<R> {
-        unsafe {
-            let pb = self.as_ptr();
-            if CVPixelBufferLockBaseAddress(pb, 0) != 0 {
-                return None;
-            }
-            let count = CVPixelBufferGetPlaneCount(pb);
-            let mut planes = Vec::with_capacity(count);
-            for i in 0..count {
-                let base = CVPixelBufferGetBaseAddressOfPlane(pb, i) as *mut u8;
-                let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, i);
-                let height = CVPixelBufferGetHeightOfPlane(pb, i);
-                let width = CVPixelBufferGetWidthOfPlane(pb, i);
-                if base.is_null() {
-                    CVPixelBufferUnlockBaseAddress(pb, 0);
-                    return None;
-                }
-                planes.push(PlaneMut { data: std::slice::from_raw_parts_mut(base, stride * height), stride, width, height });
-            }
-            let r = f(&mut planes);
-            drop(planes);
-            CVPixelBufferUnlockBaseAddress(pb, 0);
-            Some(r)
+    /// Locks the buffer read-only and hands its planes to `f`. Intended for
+    /// tests and diagnostics — the real pipeline never touches pixels on the CPU.
+    pub fn with_planes<R>(&self, f: impl FnOnce(&[Plane<'_>]) -> R) -> Option<R> {
+        let lock = BaseAddressLock::acquire(self.as_ptr(), kCVPixelBufferLock_ReadOnly)?;
+        let mut planes = Vec::new();
+        for i in 0..lock.plane_count() {
+            let (base, stride, width, height) = lock.plane(i)?;
+            // SAFETY: the plane is `stride * height` readable bytes while locked.
+            // No `&mut` to this memory can exist in-process: mutable access is
+            // only available through `WritablePixelBuffer`, which is unique and
+            // consumed before a shared `PixelBuffer` is created.
+            planes.push(Plane { data: unsafe { std::slice::from_raw_parts(base, stride * height) }, stride, width, height });
         }
+        Some(f(&planes))
     }
+}
+
+pub struct Plane<'a> {
+    pub data: &'a [u8],
+    pub stride: usize,
+    pub width: usize,
+    pub height: usize,
 }
 
 pub struct PlaneMut<'a> {
@@ -175,6 +170,92 @@ pub struct PlaneMut<'a> {
     pub stride: usize,
     pub width: usize,
     pub height: usize,
+}
+
+/// RAII base-address lock: unlocks on drop, including during unwinding.
+struct BaseAddressLock {
+    pb: CVPixelBufferRef,
+    flags: u64,
+}
+
+impl BaseAddressLock {
+    fn acquire(pb: CVPixelBufferRef, flags: u64) -> Option<Self> {
+        // SAFETY: `pb` is a valid pixel buffer for the lifetime of the guard.
+        (unsafe { CVPixelBufferLockBaseAddress(pb, flags) } == 0).then_some(Self { pb, flags })
+    }
+
+    fn plane_count(&self) -> usize {
+        unsafe { CVPixelBufferGetPlaneCount(self.pb) }
+    }
+
+    /// `(base, bytes_per_row, width, height)` of plane `i`.
+    fn plane(&self, i: usize) -> Option<(*mut u8, usize, usize, usize)> {
+        unsafe {
+            let base = CVPixelBufferGetBaseAddressOfPlane(self.pb, i) as *mut u8;
+            if base.is_null() {
+                return None;
+            }
+            Some((
+                base,
+                CVPixelBufferGetBytesPerRowOfPlane(self.pb, i),
+                CVPixelBufferGetWidthOfPlane(self.pb, i),
+                CVPixelBufferGetHeightOfPlane(self.pb, i),
+            ))
+        }
+    }
+}
+
+impl Drop for BaseAddressLock {
+    fn drop(&mut self) {
+        unsafe { CVPixelBufferUnlockBaseAddress(self.pb, self.flags) };
+    }
+}
+
+/// A pixel buffer nobody else holds yet, whose pixels may therefore be written.
+///
+/// Deliberately not `Clone`: the only way to share it is [`freeze`], which gives
+/// up write access for good. That is what makes handing `&mut [u8]` planes out
+/// sound, and it matches VideoToolbox's contract that a submitted frame is not
+/// modified afterwards.
+///
+/// [`freeze`]: WritablePixelBuffer::freeze
+pub struct WritablePixelBuffer(PixelBuffer);
+
+impl WritablePixelBuffer {
+    pub fn width(&self) -> usize {
+        self.0.width()
+    }
+
+    pub fn height(&self) -> usize {
+        self.0.height()
+    }
+
+    pub fn tag_bt709(&self) {
+        self.0.tag_bt709()
+    }
+
+    /// Locks the buffer for writing and hands its planes to `f`.
+    pub fn with_planes_mut<R>(&mut self, f: impl FnOnce(&mut [PlaneMut<'_>]) -> R) -> Option<R> {
+        let lock = BaseAddressLock::acquire(self.0.as_ptr(), 0)?;
+        let mut planes = Vec::new();
+        for i in 0..lock.plane_count() {
+            let (base, stride, width, height) = lock.plane(i)?;
+            // SAFETY: planes are disjoint `stride * height` byte regions, and
+            // `&mut self` on a non-clonable owner makes this the only access.
+            planes.push(PlaneMut { data: unsafe { std::slice::from_raw_parts_mut(base, stride * height) }, stride, width, height });
+        }
+        Some(f(&mut planes))
+    }
+
+    /// Read access, e.g. to verify what was just drawn.
+    pub fn with_planes<R>(&self, f: impl FnOnce(&[Plane<'_>]) -> R) -> Option<R> {
+        self.0.with_planes(f)
+    }
+
+    /// Gives up write access, yielding a shareable, immutable buffer.
+    pub fn freeze(self) -> PixelBuffer {
+        self.0
+    }
 }
 
 impl Clone for PixelBuffer {
@@ -208,14 +289,16 @@ impl PixelBufferPool {
         }
     }
 
-    pub fn get(&self) -> Option<PixelBuffer> {
+    /// Takes a buffer from the pool. The pool never hands out a buffer that is
+    /// still referenced elsewhere, so the caller has exclusive access to it.
+    pub fn get(&self) -> Option<WritablePixelBuffer> {
         unsafe {
             let mut pb: CVPixelBufferRef = std::ptr::null_mut();
             let rc = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, self.0.as_mut_ptr(), &mut pb);
             if rc != 0 {
                 return None;
             }
-            PixelBuffer::from_owned(pb)
+            PixelBuffer::from_owned(pb).map(WritablePixelBuffer)
         }
     }
 }

@@ -51,14 +51,23 @@ impl OffsetEstimator {
 
     /// Records one round trip: `client_send_us` and `client_recv_us` on the client
     /// clock, `host_us` on the host clock when it answered.
-    pub fn add_sample(&mut self, client_send_us: u64, host_us: u64, client_recv_us: u64) {
-        let rtt = client_recv_us.saturating_sub(client_send_us);
-        let midpoint = client_send_us + rtt / 2;
-        let offset = host_us as i64 - midpoint as i64;
+    ///
+    /// Returns false (and ignores the sample) if it is impossible: the reply
+    /// arrived before the request was sent, or the implied offset is not
+    /// representable. These values come from the peer, so they are not trusted.
+    pub fn add_sample(&mut self, client_send_us: u64, host_us: u64, client_recv_us: u64) -> bool {
+        let Some(rtt) = client_recv_us.checked_sub(client_send_us) else {
+            return false;
+        };
+        let midpoint = client_send_us as i128 + (rtt / 2) as i128;
+        let Ok(offset) = i64::try_from(host_us as i128 - midpoint) else {
+            return false;
+        };
         if self.samples.len() == self.window {
             self.samples.pop_front();
         }
         self.samples.push_back((rtt, offset));
+        true
     }
 
     /// Best estimate of `host_clock - client_clock`, in microseconds.
@@ -73,7 +82,7 @@ impl OffsetEstimator {
 
     /// Converts a host-clock timestamp to the client clock.
     pub fn host_to_client(&self, host_us: u64) -> Option<u64> {
-        self.offset_us().map(|off| (host_us as i64 - off).max(0) as u64)
+        self.offset_us().map(|off| (host_us as i128 - off as i128).clamp(0, u64::MAX as i128) as u64)
     }
 }
 
@@ -99,5 +108,29 @@ mod tests {
         assert_eq!(est.offset_us(), Some(1_000_000));
         assert_eq!(est.min_rtt_us(), Some(200));
         assert_eq!(est.host_to_client(1_050_100), Some(50_100));
+    }
+
+    #[test]
+    fn negative_offsets_and_hostile_samples() {
+        // Client clock ahead of the host clock: negative offset.
+        let mut est = OffsetEstimator::new(4);
+        assert!(est.add_sample(5_000_000, 1_000_050, 5_000_100));
+        assert_eq!(est.offset_us(), Some(-4_000_000));
+        assert_eq!(est.host_to_client(1_000_050), Some(5_000_050));
+        assert_eq!(est.host_to_client(0), Some(4_000_000));
+
+        // Reply "received" before it was sent: rejected, estimate unchanged.
+        assert!(!est.add_sample(100, 50, 99));
+        // Extreme host timestamps must not panic or wrap.
+        assert!(!est.add_sample(0, u64::MAX, 10));
+        assert_eq!(est.offset_us(), Some(-4_000_000));
+        assert!(!est.add_sample(u64::MAX - 10, 0, u64::MAX), "offset below i64::MIN is not representable");
+        assert_eq!(est.offset_us(), Some(-4_000_000));
+
+        // Conversions clamp instead of wrapping at either end of the range.
+        assert_eq!(est.host_to_client(u64::MAX), Some(u64::MAX));
+        let mut ahead = OffsetEstimator::new(4);
+        assert!(ahead.add_sample(0, 9_000_000, 0));
+        assert_eq!(ahead.host_to_client(5), Some(0), "a host time before the client's epoch clamps to zero");
     }
 }

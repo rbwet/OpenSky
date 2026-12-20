@@ -73,6 +73,9 @@ impl FragHeader {
             frag_size: u16::from_le_bytes(dgram[10..12].try_into().unwrap()),
         };
         let payload = &dgram[Self::LEN..];
+        if h.flags & !FLAG_KEYFRAME != 0 {
+            return Err(WireError::Invalid("unknown flags"));
+        }
         if h.frag_count == 0 || h.frag_index >= h.frag_count {
             return Err(WireError::Invalid("fragment index out of range"));
         }
@@ -82,7 +85,9 @@ impl FragHeader {
         if h.frag_index + 1 < h.frag_count && payload.len() != h.frag_size as usize {
             return Err(WireError::Invalid("short non-final fragment"));
         }
-        if h.frag_count as usize * h.frag_size as usize > MAX_FRAME_BYTES {
+        // Every fragment but the last is full, so the frame is at least this
+        // long; this is the same bound the sender applies in `fragment_frame`.
+        if (h.frag_count as usize - 1) * h.frag_size as usize >= MAX_FRAME_BYTES {
             return Err(WireError::Invalid("frame too large"));
         }
         Ok((h, payload))
@@ -161,14 +166,15 @@ pub struct FrameMeta {
 impl FrameMeta {
     pub const LEN: usize = 26;
 
+    // Saturating: these fields come off the network and must never panic.
     pub fn captured_us(&self) -> u64 {
-        self.display_us + self.captured_delta_us as u64
+        self.display_us.saturating_add(self.captured_delta_us as u64)
     }
     pub fn encode_start_us(&self) -> u64 {
-        self.display_us + self.encode_start_delta_us as u64
+        self.display_us.saturating_add(self.encode_start_delta_us as u64)
     }
     pub fn encode_end_us(&self) -> u64 {
-        self.display_us + self.encode_end_delta_us as u64
+        self.display_us.saturating_add(self.encode_end_delta_us as u64)
     }
 
     /// Clamps a host-clock timestamp into a delta from `display_us`.
@@ -365,9 +371,49 @@ mod tests {
         // payload longer than frag_size
         FragHeader { flags: 0, frame_id: 1, frag_index: 1, frag_count: 2, frag_size: 2 }.write(&mut d);
         assert!(FragHeader::parse(&d).is_err());
+        // unknown flag bits
+        FragHeader { flags: 0x82, frame_id: 1, frag_index: 0, frag_count: 2, frag_size: 4 }.write(&mut d);
+        assert_eq!(FragHeader::parse(&d), Err(WireError::Invalid("unknown flags")));
         assert_eq!(FragHeader::parse(&d[..5]), Err(WireError::Truncated));
         d[0] = 9;
         assert_eq!(FragHeader::parse(&d), Err(WireError::UnknownKind(9)));
+    }
+
+    #[test]
+    fn sender_and_receiver_agree_on_the_size_limit() {
+        // The largest frame the sender will fragment must be accepted by the
+        // receiver, including its final (short) fragment.
+        let frag_size = 1_200usize;
+        let big = vec![0u8; MAX_FRAME_BYTES];
+        let mut first = None;
+        let mut last = None;
+        let n = fragment_frame(1, false, &[&big], FragHeader::LEN + frag_size, |d| {
+            if first.is_none() {
+                first = Some(d.clone());
+            }
+            last = Some(d);
+        })
+        .unwrap();
+        assert_eq!(n, MAX_FRAME_BYTES.div_ceil(frag_size));
+        assert!(FragHeader::parse(&first.unwrap()).is_ok());
+        assert!(FragHeader::parse(&last.unwrap()).is_ok());
+        // One byte more is refused by the sender...
+        let too_big = vec![0u8; MAX_FRAME_BYTES + 1];
+        assert_eq!(fragment_frame(1, false, &[&too_big], FragHeader::LEN + frag_size, |_| {}), None);
+        // ...and a header describing a larger frame is refused by the receiver.
+        let mut d = vec![0u8; FragHeader::LEN + frag_size];
+        let count = (MAX_FRAME_BYTES / frag_size + 2) as u16;
+        FragHeader { flags: 0, frame_id: 1, frag_index: 0, frag_count: count, frag_size: frag_size as u16 }.write(&mut d);
+        assert_eq!(FragHeader::parse(&d), Err(WireError::Invalid("frame too large")));
+    }
+
+    #[test]
+    fn hostile_timestamps_do_not_overflow() {
+        let m = FrameMeta { display_us: u64::MAX - 5, encode_end_delta_us: u32::MAX, ..meta() };
+        assert_eq!(m.encode_end_us(), u64::MAX);
+        assert_eq!(m.captured_us(), u64::MAX);
+        assert_eq!(FrameMeta::delta(100, 50), 0);
+        assert_eq!(FrameMeta::delta(0, u64::MAX), u32::MAX);
     }
 
     #[test]

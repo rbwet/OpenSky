@@ -147,5 +147,8 @@ pub unsafe fn copy_bool_property(session: VTSessionRef, key: CFStringRef) -> Opt
         return None;
     }
     let owned = CfOwned::from_owned(value)?;
+    if CFGetTypeID(owned.as_ptr()) != CFBooleanGetTypeID() {
+        return None;
+    }
     Some(CFBooleanGetValue(owned.as_ptr()) != 0)
 }

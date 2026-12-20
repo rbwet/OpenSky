@@ -69,6 +69,8 @@ extern "C" {
     pub static kCFTypeArrayCallBacks: CFArrayCallBacks;
 
     pub fn CFBooleanGetValue(boolean: CFBooleanRef) -> Boolean;
+    pub fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    pub fn CFBooleanGetTypeID() -> usize;
 }
 
 /// An owned (+1 retained) CoreFoundation object, released on drop.
@@ -154,12 +156,15 @@ pub fn cf_bool(v: bool) -> CFBooleanRef {
 }
 
 /// Builds a CFArray of CF objects (retained by the array).
-pub fn cf_array(values: &[*const c_void]) -> CfOwned {
+pub fn cf_array(values: &[&CfOwned]) -> CfOwned {
+    let ptrs: Vec<*const c_void> = values.iter().map(|v| v.as_ptr()).collect();
+    // SAFETY: every element is a live CF object (guaranteed by `CfOwned`), and
+    // the type callbacks make the array retain them.
     unsafe {
         CfOwned::from_owned(CFArrayCreate(
             kCFAllocatorDefault,
-            values.as_ptr(),
-            values.len() as CFIndex,
+            ptrs.as_ptr(),
+            ptrs.len() as CFIndex,
             &kCFTypeArrayCallBacks,
         ))
         .expect("CFArrayCreate")

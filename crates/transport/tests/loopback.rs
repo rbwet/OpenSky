@@ -30,11 +30,22 @@ async fn pinned_connection_carries_frames_and_messages() {
         let conn = server.accept().await.unwrap().await.unwrap();
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
         let hello: ClientMsg = read_msg(&mut recv).await.unwrap().unwrap();
-        assert!(matches!(hello, ClientMsg::Hello { ref token, .. } if token == "t0ken"));
+        assert!(matches!(hello, ClientMsg::Hello { ref token, .. } if token.expose() == "t0ken"));
         write_msg(&mut send, &HostMsg::Pong { client_us: 1, host_us: 2 }).await.unwrap();
 
-        let sender = VideoSender::new(conn.clone(), host_tuning.datagram_send_buffer);
+        let sender = VideoSender::new(conn.clone());
         assert_eq!(sender.last_frame_id(), None);
+        assert_eq!(sender.backlog(), 0, "an empty queue reports no backlog");
+        assert!(sender.capacity() > host_tuning.datagram_send_buffer * 9 / 10);
+
+        // A frame larger than the whole queue is refused outright: nothing is
+        // sent and no frame id is consumed.
+        let huge = vec![0u8; host_tuning.datagram_send_buffer + 1];
+        let err = sender.send(&meta(), true, &[&[0x67, 1], &[0x68, 2]], &huge).unwrap_err();
+        assert!(matches!(err, opensky_transport::SendError::WouldOverflow { .. }), "{err}");
+        assert_eq!(sender.last_frame_id(), None);
+        assert_eq!(sender.backlog(), 0);
+
         let key: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
         let sent = sender.send(&meta(), true, &[&[0x67, 1, 2], &[0x68, 3]], &key).unwrap();
         assert_eq!(sent.frame_id, 0);
@@ -43,6 +54,13 @@ async fn pinned_connection_carries_frames_and_messages() {
         let sent = sender.send(&meta(), false, &[], &p).unwrap();
         assert_eq!((sent.frame_id, sent.datagrams), (1, 1));
         assert_eq!(sender.last_frame_id(), Some(1));
+        // The queue drains back to exactly empty once everything is on the wire.
+        let mut waited = 0;
+        while sender.backlog() != 0 && waited < 200 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            waited += 1;
+        }
+        assert_eq!(sender.backlog(), 0, "backlog returns to zero after draining");
         // Keep the connection up until the client is done.
         let _ = read_msg::<ClientMsg>(&mut recv).await;
         (key, p)
@@ -60,7 +78,7 @@ async fn pinned_connection_carries_frames_and_messages() {
     write_msg(&mut send, &hello).await.unwrap();
     assert_eq!(read_msg::<HostMsg>(&mut recv).await.unwrap(), Some(HostMsg::Pong { client_us: 1, host_us: 2 }));
 
-    let mut reasm = Reassembler::new(200_000);
+    let mut reasm = Reassembler::new(200_000, 150_000, 0);
     let mut frames = Vec::new();
     while frames.len() < 2 {
         let dgram = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read_datagram())

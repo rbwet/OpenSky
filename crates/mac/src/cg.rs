@@ -98,8 +98,8 @@ extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub static kAXTrustedCheckOptionPrompt: CFStringRef;
-    pub fn AXIsProcessTrusted() -> bool;
-    pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    pub fn AXIsProcessTrusted() -> Boolean;
+    pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> Boolean;
 }
 
 /// Whether this process may record the screen (does not prompt).
@@ -114,7 +114,7 @@ pub fn request_screen_capture_access() -> bool {
 
 /// Whether this process may post synthetic input events (does not prompt).
 pub fn has_accessibility_access() -> bool {
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() != 0 }
 }
 
 /// Like [`has_accessibility_access`] but makes macOS show the Accessibility prompt.
@@ -122,7 +122,7 @@ pub fn request_accessibility_access() -> bool {
     let mut opts = CfDict::new();
     unsafe {
         opts.set_bool(kAXTrustedCheckOptionPrompt, true);
-        AXIsProcessTrustedWithOptions(opts.as_ptr())
+        AXIsProcessTrustedWithOptions(opts.as_ptr()) != 0
     }
 }
 

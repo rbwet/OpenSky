@@ -15,7 +15,7 @@ use opensky_protocol::clock::now_us;
 use opensky_protocol::msg::Codec;
 use parking_lot::Mutex;
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeError {
@@ -32,15 +32,19 @@ pub enum EncodeError {
 /// they spend time and bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RateControl {
-    /// `EnableLowLatencyRateControl`. Holds every frame close to its bit budget
-    /// (it will drop a frame rather than overshoot), which keeps frames small
-    /// and evenly sized on the wire. Costs a steady ~5.5 ms per 1080p frame on
-    /// Apple Silicon regardless of content.
+    /// `EnableLowLatencyRateControl`. Holds the stream close to its bit budget
+    /// (it drops frames rather than overshoot) and follows bitrate changes in
+    /// both directions within a fraction of a second, which is what an
+    /// adaptive link needs. Costs a steady ~5.5 ms per 1080p frame on Apple
+    /// Silicon regardless of content; at some resolutions `encode()` blocks
+    /// for that whole time.
     #[default]
     LowLatency,
-    /// The standard real-time controller, clamped with `DataRateLimits`. Encodes
-    /// ~1.5-2.5 ms faster per frame when frames arrive at a steady cadence, but
-    /// lets individual frames overshoot and slows down when the source is bursty.
+    /// The standard real-time controller. `encode()` always returns in well
+    /// under a millisecond, but it never drops frames, so on hard content it
+    /// overshoots a low target (measured ~2x). Encode time is not reliably
+    /// better: in our measurements it was ~1 ms faster at 1080p and ~1 ms
+    /// slower at 720p and 1440p, and it degrades when frames arrive irregularly.
     Classic,
 }
 
@@ -50,7 +54,10 @@ pub struct EncoderConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Initial target bitrate.
     pub bitrate_bps: u32,
+    /// The highest bitrate [`Encoder::set_bitrate`] will ever be asked for.
+    pub max_bitrate_bps: u32,
     /// Periodic keyframe interval in seconds. `None` (the default) means keyframes
     /// only on demand, which is what you want over a lossy low-latency link.
     pub keyframe_interval_s: Option<u32>,
@@ -90,6 +97,21 @@ struct CallbackCtx {
     dropped: AtomicU64,
     failed: AtomicU64,
     last_error: AtomicU32,
+    /// Set when an access unit the encoder produced (and may reference from
+    /// later frames) never reached `on_frame`. While set, P-frames are
+    /// withheld — the receiver could not decode them — and the next submitted
+    /// frame is forced to be a keyframe, which clears it.
+    chain_broken: AtomicBool,
+    suppressed: AtomicU64,
+}
+
+impl CallbackCtx {
+    /// An encoded frame was lost on our side of the wire.
+    fn lost_output(&self, status: OSStatus) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+        self.last_error.store(status as u32, Ordering::Relaxed);
+        self.chain_broken.store(true, Ordering::Release);
+    }
 }
 
 pub struct Encoder {
@@ -119,6 +141,9 @@ impl Encoder {
         if config.fps == 0 || config.bitrate_bps == 0 {
             return Err(EncodeError::Config("fps and bitrate must be non-zero"));
         }
+        if config.max_bitrate_bps < config.bitrate_bps {
+            return Err(EncodeError::Config("max_bitrate_bps must be at least bitrate_bps"));
+        }
 
         let ctx = Box::into_raw(Box::new(CallbackCtx {
             codec: config.codec,
@@ -126,6 +151,8 @@ impl Encoder {
             dropped: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             last_error: AtomicU32::new(0),
+            chain_broken: AtomicBool::new(false),
+            suppressed: AtomicU64::new(0),
         }));
 
         let codec_type = match config.codec {
@@ -186,7 +213,11 @@ impl Encoder {
         let hardware = required_hw.then_some(true);
         let mut enc = Encoder { session, ctx, config, low_latency_rc, hardware };
         enc.configure();
-        unsafe { VTCompressionSessionPrepareToEncodeFrames(enc.session.as_mut_ptr()) };
+        let rc = unsafe { VTCompressionSessionPrepareToEncodeFrames(enc.session.as_mut_ptr()) };
+        if rc != 0 {
+            // `enc` drops here, tearing the session down and freeing `ctx`.
+            return Err(EncodeError::CreateSession(enc.config.codec, rc));
+        }
         Ok(enc)
     }
 
@@ -244,27 +275,23 @@ impl Encoder {
                 self.hardware = Some(hw);
             }
         }
+        // DataRateLimits (a hard cap on bytes per window) is deliberately not
+        // used. The low-latency controller rejects it, and with the classic
+        // controller it breaks live retargeting: measured on Apple Silicon,
+        // once it is set, later AverageBitRate changes are ignored, and a
+        // lowered limit is never raised again. An adaptive stream needs the
+        // rate to follow the target in both directions, so the average is the
+        // only rate property we touch; the congestion controller upstream
+        // closes the loop on any overshoot.
         self.set_bitrate(self.config.bitrate_bps);
     }
 
-    /// Changes the target bitrate on the fly (takes effect within a frame or two).
+    /// Changes the target bitrate on the fly (takes effect within a frame or
+    /// two). Clamped to the configured `max_bitrate_bps`.
     pub fn set_bitrate(&self, bps: u32) {
-        let bps = bps.max(50_000);
-        let avg = cf_i32(bps.min(i32::MAX as u32) as i32);
-        unsafe {
-            self.set("AverageBitRate", kVTCompressionPropertyKey_AverageBitRate, avg.as_ptr());
-        }
-        if !self.low_latency_rc {
-            // The classic rate controller is allowed to overshoot wildly; clamp it
-            // to 1.5x over any 1-second window. (The low-latency controller
-            // already holds the rate tightly and rejects this property.)
-            let bytes = cf_i64((bps as i64) * 3 / 2 / 8);
-            let secs = cf_f64(1.0);
-            let limits = cf_array(&[bytes.as_ptr(), secs.as_ptr()]);
-            unsafe {
-                self.set("DataRateLimits", kVTCompressionPropertyKey_DataRateLimits, limits.as_ptr());
-            }
-        }
+        let bps = bps.clamp(50_000, self.config.max_bitrate_bps.clamp(50_000, i32::MAX as u32));
+        let avg = cf_i32(bps as i32);
+        unsafe { self.set("AverageBitRate", kVTCompressionPropertyKey_AverageBitRate, avg.as_ptr()) };
     }
 
     /// Tells the rate controller the frame rate it should budget bits for.
@@ -275,9 +302,17 @@ impl Encoder {
         }
     }
 
-    /// Submits a frame. Returns as soon as the hardware has accepted it; the
-    /// result arrives through the output callback. Never copies pixels.
+    /// Submits a frame; the result arrives through the output callback. Never
+    /// copies pixels.
+    ///
+    /// With zero frames of encoder delay configured, VideoToolbox may hold this
+    /// call until the frame has been emitted (a few milliseconds), so call it
+    /// from a dedicated thread, never from the capture callback.
+    ///
+    /// If an earlier output was lost locally (see [`Encoder::chain_broken`]) the
+    /// frame is encoded as a keyframe regardless of `force_keyframe`.
     pub fn encode(&self, frame: &PixelBuffer, mut times: FrameTimes, force_keyframe: bool) -> Result<(), EncodeError> {
+        let force_keyframe = force_keyframe || self.chain_broken();
         times.encode_start_us = now_us();
         let refcon = Box::into_raw(Box::new(times));
         let props = if force_keyframe {
@@ -301,6 +336,9 @@ impl Encoder {
         if rc != 0 {
             // The callback will not fire for a rejected frame; reclaim the refcon.
             drop(unsafe { Box::from_raw(refcon) });
+            // Whether the encoder's reference state advanced is unknowable, so
+            // assume the worst and restart the chain.
+            unsafe { (*self.ctx).lost_output(rc) };
             return Err(EncodeError::Encode(rc));
         }
         Ok(())
@@ -323,6 +361,27 @@ impl Encoder {
     /// Whether a hardware encoder is in use, if VideoToolbox reports it.
     pub fn is_hardware(&self) -> Option<bool> {
         self.hardware
+    }
+
+    /// True if an encoded frame was lost before reaching the output callback's
+    /// consumer, so the frames after it are undecodable. The next [`encode`]
+    /// call produces a keyframe; a caller with a static source should submit
+    /// its last frame again rather than wait for new content.
+    ///
+    /// [`encode`]: Encoder::encode
+    pub fn chain_broken(&self) -> bool {
+        unsafe { (*self.ctx).chain_broken.load(Ordering::Acquire) }
+    }
+
+    /// Lets the consumer report that it could not deliver a frame it was handed
+    /// (e.g. the network layer refused it), with the same consequences.
+    pub fn mark_chain_broken(&self) {
+        unsafe { (*self.ctx).chain_broken.store(true, Ordering::Release) };
+    }
+
+    /// P-frames withheld because they followed a lost output.
+    pub fn frames_suppressed(&self) -> u64 {
+        unsafe { (*self.ctx).suppressed.load(Ordering::Relaxed) }
     }
 
     /// Frames the encoder chose to drop (rate control), since creation.
@@ -366,18 +425,28 @@ extern "C" fn output_callback(
     };
 
     if status != 0 {
-        ctx.failed.fetch_add(1, Ordering::Relaxed);
-        ctx.last_error.store(status as u32, Ordering::Relaxed);
+        // The encoder failed on this frame; what it did to its reference state
+        // is unspecified, so restart the chain.
+        ctx.lost_output(status);
         return;
     }
-    if sample.is_null() || info_flags & kVTEncodeInfo_FrameDropped != 0 {
+    if info_flags & kVTEncodeInfo_FrameDropped != 0 {
+        // A rate-control drop: the encoder knows it skipped this picture and
+        // will not reference it. The chain is intact.
         ctx.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    if sample.is_null() {
+        ctx.lost_output(0);
+        return;
+    }
 
+    // From here on an access unit exists. Any path that fails to hand it to
+    // `on_frame` must call `lost_output`, or later P-frames would be sent with
+    // consecutive ids while referencing a picture the receiver never got.
     unsafe {
         if CMSampleBufferDataIsReady(sample) == 0 {
-            ctx.dropped.fetch_add(1, Ordering::Relaxed);
+            ctx.lost_output(0);
             return;
         }
 
@@ -405,15 +474,15 @@ extern "C" fn output_callback(
             let mut nal_len: c_int = 0;
             let rc = get(desc, 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut count, &mut nal_len);
             if rc != 0 || nal_len != 4 {
-                ctx.failed.fetch_add(1, Ordering::Relaxed);
-                ctx.last_error.store(rc as u32, Ordering::Relaxed);
+                ctx.lost_output(rc);
                 return;
             }
             for i in 0..count {
                 let mut ptr: *const u8 = std::ptr::null();
                 let mut size = 0usize;
-                if get(desc, i, &mut ptr, &mut size, std::ptr::null_mut(), std::ptr::null_mut()) != 0 || ptr.is_null() {
-                    ctx.failed.fetch_add(1, Ordering::Relaxed);
+                let rc = get(desc, i, &mut ptr, &mut size, std::ptr::null_mut(), std::ptr::null_mut());
+                if rc != 0 || ptr.is_null() || size == 0 {
+                    ctx.lost_output(rc);
                     return;
                 }
                 // Borrowed from the format description, which the sample retains.
@@ -421,9 +490,15 @@ extern "C" fn output_callback(
             }
         }
 
+        if keyframe && param_sets.is_empty() {
+            // A keyframe nobody can start decoding from is not a keyframe.
+            ctx.lost_output(0);
+            return;
+        }
+
         let block = CMSampleBufferGetDataBuffer(sample);
         if block.is_null() {
-            ctx.dropped.fetch_add(1, Ordering::Relaxed);
+            ctx.lost_output(0);
             return;
         }
         let total = CMBlockBufferGetDataLength(block);
@@ -436,16 +511,28 @@ extern "C" fn output_callback(
         } else {
             // Rare: the encoder handed back a non-contiguous block buffer.
             let mut v = vec![0u8; total];
-            if CMBlockBufferCopyDataBytes(block, 0, total, v.as_mut_ptr() as *mut c_void) != 0 {
-                ctx.failed.fetch_add(1, Ordering::Relaxed);
+            let rc = CMBlockBufferCopyDataBytes(block, 0, total, v.as_mut_ptr() as *mut c_void);
+            if rc != 0 {
+                ctx.lost_output(rc);
                 return;
             }
             owned = v;
             &owned
         };
         if data.is_empty() {
-            ctx.dropped.fetch_add(1, Ordering::Relaxed);
+            ctx.lost_output(0);
             return;
+        }
+
+        if ctx.chain_broken.load(Ordering::Acquire) {
+            if !keyframe {
+                // Depends on a picture the receiver never got: withhold it.
+                ctx.suppressed.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            // This keyframe restarts the chain. Clear the flag *before* handing
+            // it over so the consumer can set it again if delivery fails.
+            ctx.chain_broken.store(false, Ordering::Release);
         }
 
         let frame = EncodedFrame {

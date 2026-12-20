@@ -6,7 +6,7 @@
 //! survives lossy coding and lets tests verify exactly which frame was decoded.
 
 use crate::{CapturedFrame, FrameSink};
-use opensky_mac::cv::{kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, PixelBuffer, PixelBufferPool};
+use opensky_mac::cv::{kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, PixelBuffer, PixelBufferPool, WritablePixelBuffer};
 use opensky_protocol::clock::now_us;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub const MIN_WIDTH: usize = CELL * BITS;
 pub const MIN_HEIGHT: usize = CELL * 4;
 
 /// Draws frame `index` into an NV12 buffer.
-pub fn draw(pb: &PixelBuffer, index: u32) {
+pub fn draw(pb: &mut WritablePixelBuffer, index: u32) {
     pb.with_planes_mut(|planes| {
         let (y, rest) = planes.split_at_mut(1);
         let y = &mut y[0];
@@ -87,7 +87,7 @@ pub fn draw(pb: &PixelBuffer, index: u32) {
 
 /// Reads the frame index back out of a (possibly lossily coded) NV12 frame.
 pub fn read_index(pb: &PixelBuffer) -> Option<u32> {
-    pb.with_planes_mut(|planes| {
+    pb.with_planes(|planes| {
         let y = &planes[0];
         if y.width < MIN_WIDTH || y.height < CELL {
             return None;
@@ -127,12 +127,14 @@ impl TestSource {
                 let mut next = Instant::now();
                 let mut index = 0u32;
                 while !flag.load(Ordering::Relaxed) {
-                    let Some(pb) = pool.get() else {
+                    let Some(mut pb) = pool.get() else {
                         std::thread::sleep(interval);
                         continue;
                     };
                     pb.tag_bt709();
-                    draw(&pb, index);
+                    draw(&mut pb, index);
+                    // Drawing is finished: from here on the frame is immutable.
+                    let pb = pb.freeze();
                     next += interval;
                     match next.checked_duration_since(Instant::now()) {
                         Some(wait) => std::thread::sleep(wait),
@@ -167,8 +169,9 @@ mod tests {
     fn barcode_roundtrip() {
         let pool = PixelBufferPool::new(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange).unwrap();
         for index in [0u32, 1, 2, 255, 0xDEAD_BEEF, u32::MAX] {
-            let pb = pool.get().unwrap();
-            draw(&pb, index);
+            let mut pb = pool.get().unwrap();
+            draw(&mut pb, index);
+            let pb = pb.freeze();
             assert_eq!(read_index(&pb), Some(index));
             assert!(!pb.io_surface().is_null());
         }

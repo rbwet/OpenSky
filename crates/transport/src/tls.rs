@@ -23,9 +23,14 @@ pub enum CongestionControl {
 pub struct Tuning {
     pub congestion: CongestionControl,
     /// Bytes of outgoing datagrams quinn may queue before it starts discarding
-    /// the oldest. Small on purpose: video that waits in a queue is stale video.
+    /// the oldest. This is a *capacity*, sized to hold one worst-case keyframe;
+    /// it is not how much we let queue up. The sender refuses a frame that
+    /// would not fit ([`crate::VideoSender::send`]) and the host stops encoding
+    /// as soon as more than a frame or two is waiting.
     pub datagram_send_buffer: usize,
-    /// Bytes of incoming datagrams buffered for the application.
+    /// Bytes of incoming datagrams buffered until the application reads them.
+    /// The receiver drains this continuously; the bound only matters if it
+    /// stalls, in which case old datagrams are discarded rather than replayed.
     pub datagram_recv_buffer: usize,
     pub idle_timeout: Duration,
     pub keep_alive: Duration,
@@ -36,7 +41,7 @@ impl Default for Tuning {
         Self {
             congestion: CongestionControl::Bbr,
             datagram_send_buffer: 1024 * 1024,
-            datagram_recv_buffer: 4 * 1024 * 1024,
+            datagram_recv_buffer: 1024 * 1024,
             idle_timeout: Duration::from_secs(8),
             keep_alive: Duration::from_secs(1),
         }
@@ -66,7 +71,7 @@ pub fn transport_config(tuning: &Tuning) -> Result<quinn::TransportConfig> {
     Ok(t)
 }
 
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     // ring keeps the build pure-Rust-plus-asm (no cmake / C toolchain beyond cc).
     // rustls flags it as deprecated only because it lacks post-quantum key
     // exchange; switching to aws-lc-rs is a drop-in change here if that matters.

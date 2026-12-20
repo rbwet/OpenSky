@@ -14,4 +14,4 @@ pub mod cv;
 pub mod vt;
 
 pub use cf::{CfDict, CfOwned, OSStatus};
-pub use cv::PixelBuffer;
+pub use cv::{PixelBuffer, WritablePixelBuffer};

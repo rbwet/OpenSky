@@ -1,0 +1,4 @@
+[env]
+# Link libopus statically so the binaries have no Homebrew runtime dependency.
+# (Found via pkg-config if installed, otherwise built from the bundled source with cmake.)
+LIBOPUS_STATIC = "1"

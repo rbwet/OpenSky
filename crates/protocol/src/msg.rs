@@ -97,9 +97,39 @@ pub struct ClientReport {
     pub latency_us: u32,
 }
 
+/// A credential. Serialises as a plain string but never prints its contents, so
+/// a message can be logged with `{:?}` without leaking the pairing token.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(s: &str) -> Self {
+        Secret(s.to_owned())
+    }
+}
+
+impl From<String> for Secret {
+    fn from(s: String) -> Self {
+        Secret(s)
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum ClientMsg {
-    Hello { version: u16, token: String, client_name: String, request: StreamRequest },
+    Hello { version: u16, token: Secret, client_name: String, request: StreamRequest },
     /// The decoder lost its reference chain; send an IDR as soon as possible.
     RequestKeyframe,
     Ping { client_us: u64 },
@@ -154,10 +184,11 @@ mod tests {
     fn roundtrip_control() {
         let msg = ClientMsg::Hello {
             version: crate::PROTOCOL_VERSION,
-            token: "secret".into(),
+            token: "s3cr3t-pairing-token".into(),
             client_name: "laptop".into(),
             request: StreamRequest::default(),
         };
+        assert!(!format!("{msg:?}").contains("s3cr3t"), "the token must not appear in Debug output");
         let bytes = encode(&msg).unwrap();
         let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
         assert_eq!(len, bytes.len() - 4);
