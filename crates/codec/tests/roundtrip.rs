@@ -64,7 +64,7 @@ fn pattern_frame(pool: &PixelBufferPool, index: u32) -> opensky_mac::PixelBuffer
 
 fn submit(enc: &Encoder, pb: &opensky_mac::PixelBuffer, force: bool) -> u64 {
     let t = now_us();
-    let times = FrameTimes { display_us: t, captured_us: t, encode_start_us: 0 };
+    let times = FrameTimes { display_us: t, captured_us: t, ..Default::default() };
     enc.encode(pb, times, force).expect("encode");
     now_us() - t
 }
@@ -322,7 +322,7 @@ fn lost_output_forces_a_keyframe() {
     // repeat (it keeps presentation timestamps increasing itself).
     let still = pattern_frame(&pool, 5);
     let t = now_us();
-    let times = FrameTimes { display_us: t, captured_us: t, encode_start_us: 0 };
+    let times = FrameTimes { display_us: t, captured_us: t, ..Default::default() };
     enc.encode(&still, times, false).expect("first submission");
     enc.encode(&still, times, true).expect("identical resubmission");
     enc.encode(&still, FrameTimes { display_us: t - 1_000, ..times }, false).expect("an older timestamp is tolerated too");

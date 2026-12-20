@@ -7,6 +7,7 @@
 //! audio to letting delay accumulate.
 
 mod capture;
+mod jitter;
 mod playback;
 mod resample;
 

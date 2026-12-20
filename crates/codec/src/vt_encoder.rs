@@ -73,6 +73,9 @@ pub struct FrameTimes {
     pub captured_us: u64,
     /// When the frame was submitted to the encoder (filled in by [`Encoder::encode`]).
     pub encode_start_us: u64,
+    /// Opaque value carried through unchanged, so the consumer can tell which
+    /// submission an output belongs to (and therefore which ones produced none).
+    pub tag: u64,
 }
 
 /// One encoded access unit, borrowed for the duration of the output callback.

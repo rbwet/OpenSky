@@ -1,11 +1,11 @@
 //! Opus packets → an output device (normally a virtual one such as BlackHole,
 //! whose other end apps on the host select as their microphone).
 
-use crate::resample::Resampler;
+use crate::jitter::{Counters, JitterReader, PacketDecoder};
 use crate::{name_matches, SAMPLE_RATE};
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -21,11 +21,14 @@ pub struct PlaybackConfig {
     pub max_buffer_us: u32,
     /// Requested hardware buffer, in frames at the device rate.
     pub device_buffer_frames: u32,
+    /// Duration of each incoming Opus packet, as announced by the sender.
+    /// Packets of any other duration are rejected.
+    pub frame_us: u32,
 }
 
 impl Default for PlaybackConfig {
     fn default() -> Self {
-        Self { device: "BlackHole".into(), target_buffer_us: 10_000, max_buffer_us: 40_000, device_buffer_frames: 128 }
+        Self { device: "BlackHole".into(), target_buffer_us: 10_000, max_buffer_us: 40_000, device_buffer_frames: 128, frame_us: 5_000 }
     }
 }
 
@@ -40,23 +43,13 @@ pub struct PlaybackStats {
     pub underruns: u64,
     /// Samples discarded to bound latency.
     pub trimmed_samples: u64,
-}
-
-#[derive(Default)]
-struct Counters {
-    packets: AtomicU64,
-    concealed: AtomicU64,
-    late: AtomicU64,
-    underruns: AtomicU64,
-    trimmed: AtomicU64,
+    /// Packets ignored because they were not the negotiated format.
+    pub rejected: u64,
 }
 
 struct Feeder {
-    decoder: opus::Decoder,
-    resampler: Resampler,
+    decoder: PacketDecoder,
     producer: rtrb::Producer<f32>,
-    last_seq: Option<u32>,
-    pcm: Vec<f32>,
     out: Vec<f32>,
 }
 
@@ -72,6 +65,7 @@ pub struct Playback {
 
 impl Playback {
     pub fn start(config: PlaybackConfig) -> Result<Self> {
+        let frame_us = config.frame_us;
         let counters = Arc::new(Counters::default());
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, u32, rtrb::Producer<f32>)>>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -93,16 +87,12 @@ impl Playback {
         })?;
         let (device_name, device_rate, producer) =
             ready_rx.recv().map_err(|_| anyhow!("audio thread exited before playback started"))??;
-        let decoder = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).context("creating Opus decoder")?;
+        if !crate::FRAME_CHOICES_US.contains(&frame_us) {
+            bail!("unsupported Opus packet duration {frame_us} us");
+        }
+        let decoder = PacketDecoder::new(device_rate, frame_us, counters.clone()).context("creating Opus decoder")?;
         Ok(Self {
-            feeder: Mutex::new(Feeder {
-                decoder,
-                resampler: Resampler::new(SAMPLE_RATE, device_rate),
-                producer,
-                last_seq: None,
-                pcm: vec![0.0; crate::frame_samples(20_000) * 6],
-                out: Vec::with_capacity(8192),
-            }),
+            feeder: Mutex::new(Feeder { decoder, producer, out: Vec::with_capacity(8192) }),
             counters,
             stop: Some(stop_tx),
             thread: Some(thread),
@@ -127,43 +117,23 @@ impl Playback {
             late: c.late.load(Ordering::Relaxed),
             underruns: c.underruns.load(Ordering::Relaxed),
             trimmed_samples: c.trimmed.load(Ordering::Relaxed),
+            rejected: c.rejected.load(Ordering::Relaxed),
         }
     }
 
     /// Decodes one Opus packet and queues it for playback. Never blocks on the
-    /// audio device.
+    /// audio device (the lock here is only ever taken by packet arrivals).
     pub fn push_packet(&self, seq: u32, packet: &[u8]) {
         let mut guard = self.feeder.lock().unwrap();
         let f = &mut *guard;
-        if let Some(last) = f.last_seq {
-            let gap = seq.wrapping_sub(last) as i32;
-            if gap <= 0 {
-                self.counters.late.fetch_add(1, Ordering::Relaxed);
-                return;
+        f.out.clear();
+        f.decoder.push(seq, packet, &mut f.out);
+        // Samples that do not fit are dropped: the reader trims the buffer long
+        // before it is full, so this only happens if the device has stalled.
+        for s in &f.out {
+            if f.producer.push(*s).is_err() {
+                break;
             }
-            // Conceal a short loss so the waveform stays continuous; after a
-            // long gap just resume (the buffer has drained anyway).
-            let missing = (gap - 1) as u32;
-            if (1..=3).contains(&missing) {
-                for _ in 0..missing {
-                    if let Ok(n) = f.decoder.decode_float(&[], &mut f.pcm, false) {
-                        f.out.clear();
-                        f.resampler.push(&f.pcm[..n], &mut f.out);
-                        write_all(&mut f.producer, &f.out);
-                        self.counters.concealed.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-        f.last_seq = Some(seq);
-        match f.decoder.decode_float(packet, &mut f.pcm, false) {
-            Ok(n) => {
-                f.out.clear();
-                f.resampler.push(&f.pcm[..n], &mut f.out);
-                write_all(&mut f.producer, &f.out);
-                self.counters.packets.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(e) => tracing::debug!("dropping undecodable audio packet: {e}"),
         }
     }
 }
@@ -173,16 +143,6 @@ impl Drop for Playback {
         self.stop.take();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
-        }
-    }
-}
-
-/// Queues samples, silently discarding what does not fit (the reader trims the
-/// buffer long before it is full, so this only happens if playback has stalled).
-fn write_all(producer: &mut rtrb::Producer<f32>, samples: &[f32]) {
-    for s in samples {
-        if producer.push(*s).is_err() {
-            break;
         }
     }
 }
@@ -225,44 +185,9 @@ fn build_stream(
     let to_samples = |us: u32| (device_rate as u64 * us as u64 / 1_000_000) as usize;
     let target = to_samples(config.target_buffer_us).max(1);
     let max_fill = to_samples(config.max_buffer_us).max(target * 2);
-    // Capacity well beyond max_fill; the reader trims to `target` past max_fill.
-    let (producer, mut consumer) = rtrb::RingBuffer::<f32>::new(max_fill * 4 + device_rate as usize / 10);
-
-    // Start (and restart after an underrun) only once the cushion has built up.
-    let mut primed = false;
-    let data_cb = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-        let mut available = consumer.slots();
-        if available > max_fill {
-            let excess = available - target;
-            if let Ok(chunk) = consumer.read_chunk(excess) {
-                chunk.commit_all();
-            }
-            counters.trimmed.fetch_add(excess as u64, Ordering::Relaxed);
-            available = target;
-        }
-        if !primed && available >= target {
-            primed = true;
-        }
-        let mut starved = false;
-        for frame in out.chunks_mut(channels.max(1)) {
-            let sample = if primed {
-                match consumer.pop() {
-                    Ok(s) => s,
-                    Err(_) => {
-                        starved = true;
-                        0.0
-                    }
-                }
-            } else {
-                0.0
-            };
-            frame.fill(sample);
-        }
-        if starved {
-            primed = false;
-            counters.underruns.fetch_add(1, Ordering::Relaxed);
-        }
-    };
+    let (producer, consumer) = rtrb::RingBuffer::<f32>::new(JitterReader::capacity_for(max_fill, device_rate));
+    let mut reader = JitterReader::new(consumer, target, max_fill, counters);
+    let data_cb = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| reader.fill(out, channels);
     let err_cb = |e| tracing::warn!("playback stream error: {e}");
 
     let mut stream_config: cpal::StreamConfig = supported_config.into();

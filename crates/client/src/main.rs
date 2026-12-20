@@ -22,11 +22,12 @@ mod app {
     use opensky_client::keys::hid_usage;
     use opensky_client::known_hosts::KnownHosts;
     use opensky_client::present_mac::LayerPresenter;
-    use opensky_client::session::{ClientConfig, Event, NullPresenter, Presenter, Session};
+    use opensky_client::session::{probe_host, ClientConfig, Event, NullPresenter, Presenter, Session};
     use opensky_client::view;
     use opensky_protocol::input::{InputEvent, MouseButton};
     use opensky_protocol::msg::{Codec, StreamRequest};
     use opensky_transport::{parse_fingerprint, CongestionControl, Fingerprint, Tuning};
+    use std::collections::HashSet;
     use std::io::{IsTerminal, Write};
     use std::net::{SocketAddr, ToSocketAddrs};
     use std::sync::Arc;
@@ -56,15 +57,21 @@ mod app {
     ///
     /// While the window has focus every key goes to the remote Mac, including
     /// ⌘Q. Local shortcuts all use ⌃⌥⇧: Q quits, F toggles full screen.
-    #[derive(Parser, Debug)]
+    // Deliberately not `Debug`: it holds the pairing token.
+    #[derive(Parser)]
     #[command(version, about)]
     struct Args {
         /// Host to connect to: `name`, `name:port` or an IP address.
         host: Option<String>,
-        /// Pairing token printed by the host. Prefer the OPENSKY_TOKEN
-        /// environment variable so it does not appear in process listings.
+        /// Pairing token (from `opensky-host --print-pairing`). Visible to
+        /// other users in process listings and kept in shell history: prefer
+        /// --token-file, the OPENSKY_TOKEN environment variable, or simply
+        /// omit it to be asked (without echo).
         #[arg(long, env = "OPENSKY_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        /// Read the pairing token from this file (first line).
+        #[arg(long, conflicts_with = "token")]
+        token_file: Option<std::path::PathBuf>,
         /// The host's certificate fingerprint (printed by the host). If omitted,
         /// the fingerprint remembered from a previous connection is used; on
         /// first contact you are asked to confirm it.
@@ -190,7 +197,10 @@ mod app {
     }
 
     struct Plan {
+        /// Everything but the pin, which is settled in `connect`.
         config: ClientConfig,
+        /// The fingerprint to require, if one is already known.
+        pin: Option<Fingerprint>,
         host_key: String,
         known_hosts: Option<KnownHosts>,
         local_cursor: bool,
@@ -202,8 +212,8 @@ mod app {
     }
 
     fn plan(args: &Args) -> Result<Plan> {
-        let target = args.host.as_deref().context("no host given (try `opensky <host> --token <token>`)")?;
-        let token = args.token.clone().context("no pairing token (pass --token or set OPENSKY_TOKEN)")?;
+        let target = args.host.as_deref().context("no host given (try `opensky <host>`)")?;
+        let token = read_token(args)?;
         let (host, port) = split_host_port(target);
         let addr = resolve(&host, port)?;
         let host_key = format!("{host}:{port}");
@@ -237,7 +247,9 @@ mod app {
         let config = ClientConfig {
             addr,
             token,
-            pin,
+            // Placeholder; `connect` replaces it with the real pin before use.
+            pin: pin.unwrap_or(Fingerprint([0; 32])),
+            drop_datagram: None,
             client_name: args.name.clone().unwrap_or_else(local_name),
             request: StreamRequest {
                 codec: match args.codec {
@@ -262,6 +274,7 @@ mod app {
         };
         Ok(Plan {
             config,
+            pin,
             host_key,
             known_hosts,
             local_cursor: args.local_cursor,
@@ -273,20 +286,82 @@ mod app {
         })
     }
 
-    /// Connects, handling first-contact confirmation and remembering the host.
-    async fn connect(
-        config: ClientConfig,
-        host_key: String,
-        mut known_hosts: Option<KnownHosts>,
-        presenter: Box<dyn Presenter>,
-        on_event: impl Fn(Event) + Send + Sync + 'static,
-    ) -> Result<Session> {
-        let unknown = config.pin.is_none();
-        let key = host_key.clone();
-        let session = Session::connect(config, presenter, move |fp| confirm_on_terminal(&key, fp), on_event).await?;
-        if unknown {
+    /// Reads the pairing token from wherever it was supplied, asking for it
+    /// (without echo) if it was not.
+    fn read_token(args: &Args) -> Result<String> {
+        let token = if let Some(token) = &args.token {
+            token.clone()
+        } else if let Some(path) = &args.token_file {
+            let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+            text.lines().next().unwrap_or("").to_owned()
+        } else if std::io::stdin().is_terminal() {
+            prompt_hidden("Pairing token: ")?
+        } else {
+            bail!("no pairing token: pass --token-file, set OPENSKY_TOKEN, or run interactively to be asked");
+        };
+        let token = token.trim().to_owned();
+        if token.is_empty() {
+            bail!("the pairing token is empty");
+        }
+        Ok(token)
+    }
+
+    /// Prompts on the terminal with echo turned off.
+    fn prompt_hidden(prompt: &str) -> Result<String> {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let fd = 0; // stdin
+        // SAFETY: plain termios calls on stdin with a properly sized struct;
+        // the original settings are restored before returning.
+        let original = unsafe {
+            let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
+            if libc::tcgetattr(fd, term.as_mut_ptr()) != 0 {
+                None
+            } else {
+                let original = term.assume_init();
+                let mut silent = original;
+                silent.c_lflag &= !libc::ECHO;
+                libc::tcsetattr(fd, libc::TCSANOW, &silent);
+                Some(original)
+            }
+        };
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line);
+        if let Some(original) = original {
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) };
+            eprintln!();
+        }
+        read.context("reading the pairing token")?;
+        Ok(line)
+    }
+
+    /// Connects. A host seen for the first time is handled in two steps so the
+    /// token never travels to an unconfirmed host: (1) a throwaway connection
+    /// learns its certificate fingerprint and is closed; (2) once the user has
+    /// approved that fingerprint, a second connection is made that requires it.
+    /// The user can take as long as they like over step 1½ — no connection is
+    /// open, so the host's handshake deadline does not apply.
+    async fn connect(plan: Plan, presenter: Box<dyn Presenter>, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Session> {
+        let Plan { mut config, pin, host_key, mut known_hosts, .. } = plan;
+        let first_contact = pin.is_none();
+        config.pin = match pin {
+            Some(pin) => pin,
+            None => {
+                let seen = probe_host(config.addr, &config.tuning).await.with_context(|| format!("reaching {host_key}"))?;
+                let key = host_key.clone();
+                // A blocking terminal read does not belong on a network worker.
+                let approved = tokio::task::spawn_blocking(move || confirm_on_terminal(&key, seen)).await?;
+                if !approved {
+                    bail!("host identity was not accepted; nothing was sent to it");
+                }
+                seen
+            }
+        };
+        let pin = config.pin;
+        let session = Session::connect(config, presenter, on_event).await?;
+        if first_contact {
             if let Some(kh) = known_hosts.as_mut() {
-                match kh.remember(&host_key, session.fingerprint) {
+                match kh.remember(&host_key, pin) {
                     Ok(()) => eprintln!("Remembered {host_key}; future connections will require this fingerprint."),
                     Err(e) => eprintln!("warning: could not remember the host fingerprint: {e:#}"),
                 }
@@ -330,7 +405,7 @@ mod app {
     }
 
     async fn run_headless(plan: Plan, duration: Option<u64>) -> Result<()> {
-        let session = connect(plan.config, plan.host_key, plan.known_hosts, Box::new(NullPresenter), |event| {
+        let session = connect(plan, Box::new(NullPresenter), |event| {
             if let Some(line) = describe(&event) {
                 println!("{line}");
             }
@@ -353,7 +428,8 @@ mod app {
             _ = limit => {}
             _ = tokio::signal::ctrl_c() => {}
         }
-        println!("{} frames presented", session.frames_presented());
+        println!("{} frames presented ({} received, {} skipped while catching up)", session.frames_presented(), session.frames_received(), session.frames_skipped());
+        session.shutdown().await;
         Ok(())
     }
 
@@ -381,12 +457,20 @@ mod app {
         pointer: (f64, f64),
         modifiers: ModifiersState,
         focused: bool,
+        /// Keys whose press was used as a local shortcut. Their repeats and
+        /// their release belong to us too, and must not leak to the host.
+        consumed: HashSet<KeyCode>,
         exit_code: i32,
     }
 
     impl App {
         fn send(&self, event: InputEvent) {
             if self.view_only {
+                return;
+            }
+            // Nothing is forwarded while another window has focus, apart from
+            // letting go of whatever was held.
+            if !self.focused && event != InputEvent::ReleaseAll {
                 return;
             }
             if let Some(session) = &self.session {
@@ -459,7 +543,7 @@ mod app {
             let proxy = self.proxy.clone();
             let events = self.proxy.clone();
             self.runtime.spawn(async move {
-                let result = connect(plan.config, plan.host_key, plan.known_hosts, Box::new(presenter), move |event| {
+                let result = connect(plan, Box::new(presenter), move |event| {
                     let _ = events.send_event(UserEvent::Session(event));
                 })
                 .await;
@@ -561,6 +645,7 @@ mod app {
                     if !focused {
                         // Whatever was held stays held on the host otherwise.
                         self.send(InputEvent::ReleaseAll);
+                        self.consumed.clear();
                     }
                     if let Some(w) = &self.window {
                         w.set_cursor_visible(self.local_cursor || !focused || self.session.is_none());
@@ -598,21 +683,24 @@ mod app {
                 WindowEvent::KeyboardInput { event, .. } => {
                     let PhysicalKey::Code(code) = event.physical_key else { return };
                     let pressed = event.state == ElementState::Pressed;
-                    if pressed && !event.repeat && self.local_chord() {
-                        match code {
-                            KeyCode::KeyQ => {
-                                self.send(InputEvent::ReleaseAll);
-                                event_loop.exit();
-                                return;
-                            }
-                            KeyCode::KeyF => {
-                                // The chord's modifiers already went to the host; let go of them.
-                                self.send(InputEvent::ReleaseAll);
-                                self.toggle_fullscreen();
-                                return;
-                            }
-                            _ => {}
+                    // A key that triggered a local shortcut stays ours until it
+                    // is released: its auto-repeats and its key-up are swallowed
+                    // even if the modifiers have since been let go.
+                    if self.consumed.contains(&code) {
+                        if !pressed {
+                            self.consumed.remove(&code);
                         }
+                        return;
+                    }
+                    if pressed && !event.repeat && self.local_chord() && matches!(code, KeyCode::KeyQ | KeyCode::KeyF) {
+                        self.consumed.insert(code);
+                        // The chord's modifiers already went to the host; let go of them.
+                        self.send(InputEvent::ReleaseAll);
+                        match code {
+                            KeyCode::KeyQ => event_loop.exit(),
+                            _ => self.toggle_fullscreen(),
+                        }
+                        return;
                     }
                     if let Some(usage) = hid_usage(code) {
                         // Auto-repeat arrives as further presses; the host marks them as repeats.
@@ -627,7 +715,7 @@ mod app {
     fn run_windowed(mut plan: Plan, runtime: tokio::runtime::Runtime) -> Result<()> {
         // First contact needs a terminal prompt, which is awkward behind a
         // window; say so up front instead of hanging.
-        if plan.config.pin.is_none() && !std::io::stdin().is_terminal() {
+        if plan.pin.is_none() && !std::io::stdin().is_terminal() {
             bail!("this host is not known yet and there is no terminal to confirm its fingerprint; pass --fingerprint");
         }
         let (local_cursor, view_only, fullscreen) = (plan.local_cursor, plan.view_only, plan.fullscreen);
@@ -653,11 +741,15 @@ mod app {
             pointer: (0.0, 0.0),
             modifiers: ModifiersState::empty(),
             focused: true,
+            consumed: HashSet::new(),
             exit_code: 0,
         };
         event_loop.run_app(&mut app).context("running the event loop")?;
-        // Disconnect cleanly before the runtime goes away.
-        drop(app.session.take());
+        // Orderly exit: release anything held on the host (and wait for that
+        // to be delivered), then stop the decoder and the microphone.
+        if let Some(session) = app.session.take() {
+            app.runtime.block_on(session.shutdown());
+        }
         app.runtime.shutdown_timeout(Duration::from_millis(300));
         if app.exit_code != 0 {
             std::process::exit(app.exit_code);

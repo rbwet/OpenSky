@@ -116,6 +116,13 @@ pub struct TestSource {
 
 impl TestSource {
     pub fn start(width: u32, height: u32, fps: u32, sink: FrameSink) -> Option<Self> {
+        Self::start_limited(width, height, fps, None, sink)
+    }
+
+    /// Like [`TestSource::start`], but after `limit` frames it goes quiet —
+    /// like a screen that has stopped changing. (ScreenCaptureKit delivers
+    /// nothing while the screen is static, and recovery has to work then too.)
+    pub fn start_limited(width: u32, height: u32, fps: u32, limit: Option<u32>, sink: FrameSink) -> Option<Self> {
         let (w, h) = ((width as usize).max(MIN_WIDTH) & !1, (height as usize).max(MIN_HEIGHT) & !1);
         let pool = PixelBufferPool::new(w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -127,6 +134,11 @@ impl TestSource {
                 let mut next = Instant::now();
                 let mut index = 0u32;
                 while !flag.load(Ordering::Relaxed) {
+                    if limit.is_some_and(|n| index >= n) {
+                        // Static screen: no more frames, but stay alive.
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
                     let Some(mut pb) = pool.get() else {
                         std::thread::sleep(interval);
                         continue;
@@ -175,6 +187,19 @@ mod tests {
             assert_eq!(read_index(&pb), Some(index));
             assert!(!pb.io_surface().is_null());
         }
+    }
+
+    #[test]
+    fn limited_source_goes_static() {
+        let got: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let sink = got.clone();
+        let src = TestSource::start_limited(640, 360, 200, Some(10), Box::new(move |f| {
+            sink.lock().unwrap().push(read_index(&f.pixel_buffer).unwrap());
+        }))
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        drop(src); // must still stop promptly while idle
+        assert_eq!(*got.lock().unwrap(), (0..10).collect::<Vec<u32>>(), "exactly the first ten frames, then nothing");
     }
 
     #[test]

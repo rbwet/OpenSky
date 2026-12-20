@@ -10,38 +10,57 @@ use opensky_transport::{read_msg, write_msg};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 /// A peer gets this long to complete the TLS handshake and present its token.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connections allowed to sit in the unauthenticated phase at once. Anything
 /// beyond this is refused immediately, so strangers cannot tie up the host.
 const MAX_PENDING_HANDSHAKES: usize = 8;
 /// Delay before telling a peer its token was wrong.
 const BAD_TOKEN_DELAY: Duration = Duration::from_millis(300);
+/// How long a session gets to tear itself down before it is abandoned.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct ActiveSession {
     cancel: watch::Sender<bool>,
+    conn: quinn::Connection,
     task: JoinHandle<()>,
 }
 
 impl ActiveSession {
-    /// Asks the session to end and waits until its pipeline is fully torn down.
-    async fn stop(self) {
+    /// Ends the session and waits until its pipeline is fully torn down.
+    async fn stop(mut self) {
         let _ = self.cancel.send(true);
-        let _ = self.task.await;
+        // Closing the connection unblocks anything the session is waiting on
+        // from the peer (a write the client is not reading, for instance), so
+        // a misbehaving client cannot keep the session — and us — waiting.
+        self.conn.close(0u32.into(), b"session ended");
+        if tokio::time::timeout(STOP_TIMEOUT, &mut self.task).await.is_err() {
+            tracing::error!("a session did not shut down within {STOP_TIMEOUT:?}; abandoning it");
+            self.task.abort();
+        }
     }
 }
 
-/// Runs until `shutdown` fires or the endpoint closes.
+#[derive(Default)]
+struct State {
+    session: Option<ActiveSession>,
+    /// Set once the server is shutting down: no further session may start.
+    closed: bool,
+}
+
+/// Runs until `shutdown` fires or the endpoint closes. When it returns, every
+/// connection handler has finished and no session is running.
 pub async fn serve(
     endpoint: quinn::Endpoint,
     cfg: Arc<HostConfig>,
     status: SharedStatus,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let active: Arc<Mutex<Option<ActiveSession>>> = Arc::default();
+    let state: Arc<Mutex<State>> = Arc::default();
     let handshakes = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
+    let mut handlers: JoinSet<()> = JoinSet::new();
 
     loop {
         tokio::select! {
@@ -49,18 +68,30 @@ pub async fn serve(
                 let Some(incoming) = incoming else { break };
                 match handshakes.clone().try_acquire_owned() {
                     Ok(permit) => {
-                        tokio::spawn(handle(incoming, permit, cfg.clone(), status.clone(), active.clone()));
+                        handlers.spawn(handle(incoming, permit, cfg.clone(), status.clone(), state.clone()));
                     }
                     Err(_) => incoming.refuse(),
                 }
             }
+            // Reap finished handlers so the set does not grow.
+            Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
             _ = shutdown.changed() => break,
         }
     }
 
-    if let Some(session) = active.lock().await.take() {
+    // Shut the door first (under the lock a handler would need to install a
+    // session), then stop what is running, then wait for the handlers: any
+    // still authenticating are cancelled, and any that got as far as the lock
+    // see `closed` and back out.
+    let running = {
+        let mut state = state.lock().await;
+        state.closed = true;
+        state.session.take()
+    };
+    if let Some(session) = running {
         session.stop().await;
     }
+    handlers.shutdown().await;
     endpoint.close(0u32.into(), b"host shutting down");
     endpoint.wait_idle().await;
     Ok(())
@@ -71,7 +102,7 @@ async fn handle(
     permit: OwnedSemaphorePermit,
     cfg: Arc<HostConfig>,
     status: SharedStatus,
-    active: Arc<Mutex<Option<ActiveSession>>>,
+    state: Arc<Mutex<State>>,
 ) {
     let remote = incoming.remote_address();
     let authenticated = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
@@ -97,19 +128,32 @@ async fn handle(
     // One session at a time. A newly authenticated client takes over: the old
     // session is stopped and fully torn down (capture, encoder, held keys)
     // before the new one starts.
-    let mut slot = active.lock().await;
-    if let Some(old) = slot.take() {
+    let mut state = state.lock().await;
+    if state.closed {
+        conn.close(0u32.into(), b"host shutting down");
+        return;
+    }
+    if let Some(old) = state.session.take() {
         old.stop().await;
     }
     let (cancel, cancel_rx) = watch::channel(false);
-    let params = SessionParams { conn, ctrl_send, ctrl_recv, client_name: client_name.clone(), request, cfg, status, cancel: cancel_rx };
+    let params = SessionParams {
+        conn: conn.clone(),
+        ctrl_send,
+        ctrl_recv,
+        client_name: client_name.clone(),
+        request,
+        cfg,
+        status,
+        cancel: cancel_rx,
+    };
     let task = tokio::spawn(async move {
         match session::run(params).await {
             Ok(()) => tracing::info!(client = %client_name, "session ended"),
             Err(e) => tracing::warn!(client = %client_name, "session ended: {e:#}"),
         }
     });
-    *slot = Some(ActiveSession { cancel, task });
+    state.session = Some(ActiveSession { cancel, conn, task });
 }
 
 /// Reads the client's Hello and checks protocol version and pairing token.
@@ -135,10 +179,14 @@ async fn authenticate(
 }
 
 async fn reject<T>(conn: &quinn::Connection, send: &mut quinn::SendStream, reason: &str) -> Result<T> {
-    let _ = write_msg(send, &HostMsg::Rejected { reason: reason.to_owned() }).await;
-    let _ = send.finish();
-    // Give the message a moment to be delivered before the connection goes away.
-    let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+    // Bounded by the caller's handshake timeout as well; a peer that will not
+    // read its rejection simply gets disconnected.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let _ = write_msg(send, &HostMsg::Rejected { reason: reason.to_owned() }).await;
+        let _ = send.finish();
+        let _ = send.stopped().await;
+    })
+    .await;
     conn.close(1u32.into(), b"rejected");
     bail!("{reason}")
 }

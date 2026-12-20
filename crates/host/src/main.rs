@@ -101,7 +101,9 @@ mod cli {
         /// Generate a new pairing token (existing clients must be given it).
         #[arg(long)]
         reset_token: bool,
-        /// Print the pairing details and exit.
+        /// Print the pairing token and the full connect command, then exit.
+        /// (They are not printed at normal start-up: the token is a credential
+        /// and has no business in logs or scrollback.)
         #[arg(long)]
         print_pairing: bool,
         /// List capturable displays and exit.
@@ -167,12 +169,22 @@ mod cli {
         let fingerprint = identity.fingerprint();
         let name = host_name();
 
+        // The token authorises viewing and controlling this Mac. It is shown
+        // only on explicit request (here, or via the menu bar's copy items).
+        let connect_command = format!("opensky {name}:{} --token {token} --fingerprint {fingerprint}", args.port);
+        let cfg_token = token.clone();
+        if args.print_pairing {
+            println!("fingerprint  {fingerprint}");
+            println!("token        {token}");
+            println!("connect with {connect_command}");
+            println!("\n(Tip: `export OPENSKY_TOKEN=...` on the client instead of --token keeps it out of process listings.)");
+            return Ok(());
+        }
         println!("OpenSky host {}", env!("CARGO_PKG_VERSION"));
         println!("  fingerprint  {fingerprint}");
-        println!("  token        {token}");
-        println!("  connect with opensky {name}:{} --token {token} --fingerprint {fingerprint}", args.port);
-        if args.print_pairing {
-            return Ok(());
+        println!("  pairing      run `opensky-host --print-pairing`{}", if args.headless { "" } else { " or use the menu bar's \"Copy Connect Command\"" });
+        if args.reset_token {
+            println!("  token        regenerated; previously paired clients need the new one");
         }
 
         let source = match args.source {
@@ -206,6 +218,7 @@ mod cli {
             host_name: name,
             source,
             test_size: parse_size(&args.test_size)?,
+            test_frame_limit: None,
             rate_control: match args.rate_control {
                 RateControlArg::LowLatency => RateControl::LowLatency,
                 RateControlArg::Classic => RateControl::Classic,
@@ -221,6 +234,7 @@ mod cli {
             mic_device: args.mic_device.clone(),
             mic_buffer_us: args.mic_buffer_ms.clamp(2, 200) * 1000,
             tuning: tuning.clone(),
+            input_observer: None,
         });
 
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("opensky-net").enable_all().build()?;
@@ -235,15 +249,47 @@ mod cli {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let serve = runtime.spawn(server::serve(endpoint, cfg, status.clone(), shutdown_rx));
+        if args.headless {
+            // Wait for Ctrl-C, then shut down cleanly.
+            return runtime.block_on(async {
+                let _ = tokio::signal::ctrl_c().await;
+                tracing::info!("shutting down");
+                let _ = shutdown_tx.send(true);
+                serve.await??;
+                anyhow::Ok(())
+            });
+        }
 
-        // Headless: wait for Ctrl-C, then shut down cleanly.
-        let _ = args.headless;
-        runtime.block_on(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutting down");
-            let _ = shutdown_tx.send(true);
-            serve.await??;
-            anyhow::Ok(())
-        })
+        // Menu-bar mode: AppKit owns the main thread; Ctrl-C still works when
+        // launched from a terminal.
+        {
+            let shutdown = shutdown_tx.clone();
+            runtime.spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    let _ = shutdown.send(true);
+                    // Give sessions a moment to release keys and close, then leave.
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    std::process::exit(0);
+                }
+            });
+        }
+        let serve = std::cell::RefCell::new(Some(serve));
+        let handle = runtime.handle().clone();
+        opensky_host::menubar::run(opensky_host::menubar::MenuModel {
+            status,
+            connect_command,
+            token: cfg_token,
+            fingerprint: fingerprint.to_string(),
+            needs_screen_recording: source == SourceKind::Screen,
+            on_quit: Box::new(move || {
+                let _ = shutdown_tx.send(true);
+                // Wait (briefly) for the session to be torn down so no key or
+                // button is left held on this Mac.
+                if let Some(task) = serve.borrow_mut().take() {
+                    let _ = handle.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), task).await });
+                }
+            }),
+        });
+        Ok(())
     }
 }

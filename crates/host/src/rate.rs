@@ -6,6 +6,18 @@
 //! its floor — the bitrate is cut hard, and it is rebuilt gradually afterwards.
 //! When the bitrate floor is not enough, the frame rate is halved as well.
 
+/// How much encoded video may be waiting to be sent, expressed as transmission
+/// time at the current bitrate. This one budget is used both by the encoder
+/// thread (it holds frames back beyond it) and by the controller (a backlog
+/// that persists beyond it is congestion), so the two can never disagree.
+pub const BACKLOG_BUDGET_US: u64 = 25_000;
+
+/// [`BACKLOG_BUDGET_US`] in bytes at `bitrate_bps`, but never less than one
+/// full datagram (otherwise a single small frame would count as a backlog).
+pub fn backlog_budget(bitrate_bps: u32) -> usize {
+    ((bitrate_bps as u64 * BACKLOG_BUDGET_US / 8 / 1_000_000) as usize).max(1_400)
+}
+
 /// Measurements for one control interval.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Sample {
@@ -58,6 +70,8 @@ pub struct RateController {
     /// never ours to fix (a longer route, a VPN hop) and becomes the new floor.
     delay_strikes: u32,
     delay_rtt_us: u64,
+    /// Consecutive intervals in which the send queue was over budget.
+    backlog_streak: u32,
 }
 
 const DECREASE_HOLD_US: u64 = 300_000;
@@ -83,7 +97,13 @@ impl RateController {
             calm_since_us: 0,
             delay_strikes: 0,
             delay_rtt_us: 0,
+            backlog_streak: 0,
         }
+    }
+
+    /// True when the bitrate cannot be lowered any further.
+    pub fn at_floor(&self) -> bool {
+        self.bps <= self.cfg.min_bps
     }
 
     pub fn current(&self) -> Decision {
@@ -115,9 +135,15 @@ impl RateController {
         }
 
         let loss = if s.sent_packets >= 20 { s.lost_packets as f64 / s.sent_packets as f64 } else { 0.0 };
-        // More than ~2 frames' worth of bytes queued means we are outrunning the link.
-        let frame_bytes = (self.bps as u64 / 8 / self.fps.max(1) as u64).max(1_500);
-        let backlogged = s.backlog_bytes as u64 > frame_bytes * 2;
+        // A queue over budget in one sample is normal right after a keyframe
+        // (it is a burst, and the encoder is already holding back behind it).
+        // Over budget in two samples running means the link is not keeping up.
+        if s.backlog_bytes > backlog_budget(self.bps) {
+            self.backlog_streak += 1;
+        } else {
+            self.backlog_streak = 0;
+        }
+        let backlogged = self.backlog_streak >= 2;
         let delayed = self.rtt_floor_us != u64::MAX && s.rtt_us > self.rtt_floor_us * 2 + 10_000;
         let lossy = loss > 0.02 || s.client_frames_lost >= 3;
         let congested = backlogged || delayed || lossy;
@@ -161,6 +187,8 @@ impl RateController {
                 }
             }
         } else {
+            // Strikes count *consecutive* trouble at the floor.
+            self.floor_strikes = 0;
             if self.calm_since_us == 0 {
                 self.calm_since_us = s.now_us;
             }
@@ -231,16 +259,22 @@ mod tests {
     fn backlog_cuts_hard_and_recovery_is_gradual() {
         let mut rc = RateController::new(cfg());
         let mut now = 1_000_000;
+        // One over-budget sample is just a keyframe burst draining: no cut
+        // (the healthy sample still lets start-up probing raise the rate).
         let s = Sample { backlog_bytes: 400_000, ..healthy(&rc, now) };
-        assert_eq!(rc.update(&s).unwrap().bitrate_bps, 3_600_000);
-        // A second signal inside the hold window does not cut again.
+        assert_eq!(rc.update(&s).unwrap().bitrate_bps, 7_500_000);
+        // Still over budget an interval later: the link is not keeping up.
+        now += 100_000;
+        let s = Sample { backlog_bytes: 400_000, ..healthy(&rc, now) };
+        assert_eq!(rc.update(&s).unwrap().bitrate_bps, 4_500_000);
+        // A further signal inside the hold window does not cut again.
         now += 100_000;
         let s = Sample { backlog_bytes: 400_000, ..healthy(&rc, now) };
         assert_eq!(rc.update(&s), None);
         // After the hold it does.
         now += 300_000;
         let s = Sample { backlog_bytes: 400_000, ..healthy(&rc, now) };
-        assert_eq!(rc.update(&s).unwrap().bitrate_bps, 2_160_000);
+        assert_eq!(rc.update(&s).unwrap().bitrate_bps, 2_700_000);
 
         // Clean again: no increase for a second, then +5% steps (not the 25% of start-up).
         let mut increases = Vec::new();
@@ -252,8 +286,8 @@ mod tests {
             }
         }
         let first = increases.first().unwrap();
-        assert!(first.0 >= 1_400_000 + 1_000_000, "held for 1 s after the last cut, first increase at {}", first.0);
-        assert_eq!(first.1, 2_268_000);
+        assert!(first.0 >= 1_500_000 + 1_000_000, "held for 1 s after the last cut, first increase at {}", first.0);
+        assert_eq!(first.1, 2_835_000);
     }
 
     #[test]
@@ -285,12 +319,16 @@ mod tests {
         for _ in 0..40 {
             let s = Sample { backlog_bytes: 1_000_000, ..healthy(&rc, now) };
             if let Some(d) = rc.update(&s) {
-                assert_eq!(d.bitrate_bps, 500_000);
-                seen_fps.push(d.fps);
+                if d.fps != *seen_fps.last().unwrap() {
+                    // The frame rate is only touched once the bitrate has nothing left to give.
+                    assert_eq!(d.bitrate_bps, 500_000);
+                    seen_fps.push(d.fps);
+                }
             }
             now += 100_000;
         }
         assert_eq!(seen_fps, vec![60, 30, 15], "halves, never below the minimum");
+        assert_eq!(rc.current().bitrate_bps, 500_000);
 
         for _ in 0..100 {
             let s = healthy(&rc, now);
@@ -304,12 +342,49 @@ mod tests {
     #[test]
     fn oversized_frame_halves_immediately_even_inside_the_hold() {
         let mut rc = RateController::new(cfg());
-        let s = Sample { backlog_bytes: 400_000, ..healthy(&rc, 1_000_000) };
-        rc.update(&s); // 6.0 -> 3.6 Mbps, starts the hold-off
-        assert_eq!(rc.frame_too_large(1_050_000).unwrap().bitrate_bps, 1_800_000);
-        assert_eq!(rc.frame_too_large(1_060_000).unwrap().bitrate_bps, 900_000);
-        assert_eq!(rc.frame_too_large(1_070_000).unwrap().bitrate_bps, 500_000, "clamped to the floor");
-        assert_eq!(rc.frame_too_large(1_080_000), None);
+        let s = Sample { lost_packets: 30, ..healthy(&rc, 1_000_000) };
+        rc.update(&s); // 6.0 -> 4.5 Mbps, starts the hold-off
+        assert!(!rc.at_floor());
+        assert_eq!(rc.frame_too_large(1_050_000).unwrap().bitrate_bps, 2_250_000);
+        assert_eq!(rc.frame_too_large(1_060_000).unwrap().bitrate_bps, 1_125_000);
+        assert_eq!(rc.frame_too_large(1_070_000).unwrap().bitrate_bps, 562_500);
+        assert_eq!(rc.frame_too_large(1_080_000).unwrap().bitrate_bps, 500_000, "clamped to the floor");
+        assert_eq!(rc.frame_too_large(1_090_000), None);
+        assert!(rc.at_floor());
+    }
+
+    #[test]
+    fn the_backlog_budget_is_a_time_budget() {
+        // 25 ms of video at each bitrate.
+        assert_eq!(backlog_budget(20_000_000), 62_500);
+        assert_eq!(backlog_budget(8_000_000), 25_000);
+        // At the 500 kbps floor that is about one datagram, not the ~260 ms a
+        // fixed 16 KiB allowance would be.
+        assert_eq!(backlog_budget(500_000), 1_562);
+        assert_eq!(backlog_budget(100_000), 1_400, "never below one datagram");
+        for bps in [500_000u32, 2_000_000, 8_000_000, 50_000_000] {
+            let ms = backlog_budget(bps) as f64 * 8.0 / bps as f64 * 1000.0;
+            assert!((24.9..=25.1).contains(&ms), "{bps} bps -> {ms:.1} ms of queue");
+        }
+    }
+
+    /// Two unrelated moments of trouble at the bitrate floor, with a long
+    /// healthy stretch between them, must not add up to a frame-rate cut.
+    #[test]
+    fn floor_strikes_do_not_accumulate_across_healthy_periods() {
+        let mut rc = RateController::new(RateConfig { start_bps: 500_000, ..cfg() });
+        let mut now = 1_000_000;
+        // Low utilisation keeps the bitrate at the floor throughout.
+        let quiet = |now| Sample { now_us: now, rtt_us: 2_000, sent_packets: 50, sent_bytes: 200, ..Default::default() };
+        for round in 0..4 {
+            rc.update(&Sample { lost_packets: 10, ..quiet(now) }); // one strike
+            assert_eq!(rc.current().fps, 60, "round {round}: a single strike never lowers the frame rate");
+            for _ in 0..50 {
+                now += 100_000;
+                rc.update(&quiet(now));
+            }
+        }
+        assert_eq!(rc.current(), Decision { bitrate_bps: 500_000, fps: 60 });
     }
 
     #[test]

@@ -89,19 +89,22 @@ impl Injector {
         modifier_flags(self.keys_down.iter().copied())
     }
 
-    fn post(&mut self, event: CGEventRef) {
+    /// Posts and releases `event`. Returns false if the event could not be
+    /// created (null), in which case nothing happened.
+    fn post(&mut self, event: CGEventRef) -> bool {
         if event.is_null() {
             self.events_ignored += 1;
-            return;
+            return false;
         }
         unsafe {
             CGEventPost(kCGHIDEventTap, event);
             CFRelease(event);
         }
         self.events_posted += 1;
+        true
     }
 
-    fn mouse_event(&mut self, kind: u32, button: MouseButton, click_count: i64) {
+    fn mouse_event(&mut self, kind: u32, button: MouseButton, click_count: i64) -> bool {
         let cg_button = match button {
             MouseButton::Left => kCGMouseButtonLeft,
             MouseButton::Right => kCGMouseButtonRight,
@@ -119,7 +122,7 @@ impl Injector {
                 }
             }
         }
-        self.post(event);
+        self.post(event)
     }
 
     pub fn handle(&mut self, event: &InputEvent, now_us: u64) {
@@ -167,10 +170,8 @@ impl Injector {
                         _ => 1,
                     };
                     self.last_click = Some(Click { button, at_us: now_us, pos: self.pos, count });
-                    self.buttons_down.insert(idx);
                     count
                 } else {
-                    self.buttons_down.remove(&idx);
                     self.last_click.as_ref().filter(|c| c.button == button).map_or(1, |c| c.count)
                 };
                 let kind = match (button, pressed) {
@@ -181,7 +182,17 @@ impl Injector {
                     (_, true) => kCGEventOtherMouseDown,
                     (_, false) => kCGEventOtherMouseUp,
                 };
-                self.mouse_event(kind, button, count);
+                // The held-set mirrors what the system was actually told: it is
+                // updated only if the event really was posted, so a failed
+                // release is still known (and retried by `release_all`), and a
+                // failed press is not later "released".
+                if self.mouse_event(kind, button, count) {
+                    if pressed {
+                        self.buttons_down.insert(idx);
+                    } else {
+                        self.buttons_down.remove(&idx);
+                    }
+                }
             }
             InputEvent::Scroll { dx, dy, precise } => {
                 if !(dx.is_finite() && dy.is_finite()) {
@@ -219,18 +230,28 @@ impl Injector {
                     self.events_ignored += 1;
                     return;
                 }
+                // Modifier flags on the event must reflect the state *after*
+                // this key: include a pressed modifier, exclude a released one.
                 if pressed {
                     self.keys_down.insert(usage);
                 } else {
                     self.keys_down.remove(&usage);
                 }
-                self.key_event(vk, pressed, repeat);
+                let posted = self.key_event(vk, pressed, repeat);
+                // Keep the held-set truthful if the event could not be created.
+                if !posted {
+                    if pressed && !repeat {
+                        self.keys_down.remove(&usage);
+                    } else if !pressed {
+                        self.keys_down.insert(usage);
+                    }
+                }
             }
             InputEvent::ReleaseAll => self.release_all(),
         }
     }
 
-    fn key_event(&mut self, vk: u16, pressed: bool, repeat: bool) {
+    fn key_event(&mut self, vk: u16, pressed: bool, repeat: bool) -> bool {
         let event = unsafe { CGEventCreateKeyboardEvent(self.source, vk, pressed) };
         if !event.is_null() {
             unsafe {
@@ -242,32 +263,44 @@ impl Injector {
                 }
             }
         }
-        self.post(event);
+        self.post(event)
     }
 
     /// Releases every key and button we are holding, so nothing stays stuck
-    /// down when the client loses focus or disconnects.
+    /// down when the client loses focus or disconnects. A release that cannot
+    /// be posted stays recorded as held and is retried a few times.
     pub fn release_all(&mut self) {
-        let keys: Vec<u16> = self.keys_down.iter().copied().collect();
-        // Release ordinary keys before modifiers so no key-up fires with a
-        // different modifier state than its key-down.
-        for usage in keys.iter().copied().filter(|u| modifier_of(*u).is_none()).chain(keys.iter().copied().filter(|u| modifier_of(*u).is_some())) {
-            self.keys_down.remove(&usage);
-            if let Some(vk) = hid_to_mac_vk(usage) {
-                self.key_event(vk, false, false);
+        for _attempt in 0..3 {
+            if !self.anything_held() {
+                break;
             }
-        }
-        let buttons: Vec<u8> = self.buttons_down.iter().copied().collect();
-        for idx in buttons {
-            self.buttons_down.remove(&idx);
-            let (kind, button) = match idx {
-                0 => (kCGEventLeftMouseUp, MouseButton::Left),
-                1 => (kCGEventRightMouseUp, MouseButton::Right),
-                2 => (kCGEventOtherMouseUp, MouseButton::Middle),
-                3 => (kCGEventOtherMouseUp, MouseButton::Back),
-                _ => (kCGEventOtherMouseUp, MouseButton::Forward),
-            };
-            self.mouse_event(kind, button, 1);
+            let keys: Vec<u16> = self.keys_down.iter().copied().collect();
+            // Release ordinary keys before modifiers so no key-up fires with a
+            // different modifier state than its key-down.
+            let ordered = keys.iter().copied().filter(|u| modifier_of(*u).is_none()).chain(keys.iter().copied().filter(|u| modifier_of(*u).is_some()));
+            for usage in ordered {
+                let Some(vk) = hid_to_mac_vk(usage) else {
+                    self.keys_down.remove(&usage);
+                    continue;
+                };
+                self.keys_down.remove(&usage); // so the event's flags exclude it
+                if !self.key_event(vk, false, false) {
+                    self.keys_down.insert(usage);
+                }
+            }
+            let buttons: Vec<u8> = self.buttons_down.iter().copied().collect();
+            for idx in buttons {
+                let (kind, button) = match idx {
+                    0 => (kCGEventLeftMouseUp, MouseButton::Left),
+                    1 => (kCGEventRightMouseUp, MouseButton::Right),
+                    2 => (kCGEventOtherMouseUp, MouseButton::Middle),
+                    3 => (kCGEventOtherMouseUp, MouseButton::Back),
+                    _ => (kCGEventOtherMouseUp, MouseButton::Forward),
+                };
+                if self.mouse_event(kind, button, 1) {
+                    self.buttons_down.remove(&idx);
+                }
+            }
         }
     }
 

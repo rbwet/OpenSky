@@ -66,3 +66,19 @@ pub async fn connect(
     let seen = pinned.seen().context("handshake finished without a server certificate")?;
     Ok((endpoint, conn, seen))
 }
+
+/// Connects just far enough to learn which certificate a host presents, then
+/// disconnects. Nothing application-level is sent.
+///
+/// This is the first half of trust-on-first-use: show the fingerprint to the
+/// user, and only after they approve it [`connect`] again with it pinned. Doing
+/// it in two connections means no unauthenticated connection is held open
+/// while a human reads a fingerprint (the host gives such connections only a
+/// few seconds), and the pairing token only ever travels on a pinned connection.
+pub async fn probe_fingerprint(addr: SocketAddr, tuning: &Tuning) -> Result<Fingerprint> {
+    let (endpoint, conn, seen) = connect(addr, None, tuning).await?;
+    conn.close(0u32.into(), b"fingerprint probe");
+    // Let the close reach the host so it does not sit waiting for a Hello.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), endpoint.wait_idle()).await;
+    Ok(seen)
+}

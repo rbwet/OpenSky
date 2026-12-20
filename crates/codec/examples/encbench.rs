@@ -64,7 +64,7 @@ fn main() {
                         std::thread::sleep(d);
                     }
                     let t = now_us();
-                    enc.encode(&pb, FrameTimes { display_us: t, captured_us: t, encode_start_us: 0 }, i == 0).unwrap();
+                    enc.encode(&pb, FrameTimes { display_us: t, captured_us: t, ..Default::default() }, i == 0).unwrap();
                     submit_us.push(now_us() - t);
                 }
                 enc.flush();

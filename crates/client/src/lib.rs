@@ -4,6 +4,7 @@
 //! The windowing shell lives in the binary; everything here is headless so it
 //! can be driven by tests.
 
+pub mod input_queue;
 pub mod keys;
 pub mod known_hosts;
 pub mod stats;

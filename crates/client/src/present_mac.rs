@@ -14,14 +14,25 @@ use opensky_mac::PixelBuffer;
 
 pub struct LayerPresenter {
     layer: Retained<CALayer>,
-    /// The frames currently (and previously) on screen. Holding them keeps
-    /// their surfaces out of the decoder's pool until they are off screen.
+    /// The two most recently submitted frames.
+    ///
+    /// What actually keeps a surface from being recycled while it is on screen
+    /// is not this: it is the IOSurface *use count*. The layer (and through it
+    /// the WindowServer) marks the surface in use for as long as it may be
+    /// scanned out, and `CVPixelBufferPool` will not hand out a buffer whose
+    /// surface is in use — the same mechanism every IOSurface-based video
+    /// path relies on. Holding the pixel buffers here as well is belt and
+    /// braces for the short window between `setContents` and the render
+    /// server picking the surface up; it is not a completion fence.
     held: [Option<PixelBuffer>; 2],
 }
 
-// SAFETY: the layer is only touched inside explicit CATransactions, which is
-// the supported way to mutate a layer tree from a background thread; the
-// presenter is owned by the decode thread alone.
+// SAFETY: this is narrowly about the one video sublayer created in `attach`,
+// which nothing else holds a reference to. After `attach` it is touched only
+// from the decode thread, and only to assign `contents` inside an explicit
+// CATransaction — the documented way to mutate a layer off the main thread.
+// The main thread never reads or writes this layer again (its geometry follows
+// the superlayer through the autoresizing mask, inside Core Animation).
 unsafe impl Send for LayerPresenter {}
 
 impl LayerPresenter {
@@ -45,10 +56,12 @@ impl LayerPresenter {
 }
 
 impl Presenter for LayerPresenter {
-    fn present(&mut self, frame: &PixelBuffer) {
+    fn present(&mut self, frame: &PixelBuffer) -> bool {
         let surface = frame.io_surface();
         if surface.is_null() {
-            return;
+            // Not IOSurface-backed: nothing we can hand the compositor. Say so
+            // rather than let it be counted as shown.
+            return false;
         }
         CATransaction::begin();
         // No implicit cross-fade between frames.
@@ -61,5 +74,6 @@ impl Presenter for LayerPresenter {
         CATransaction::flush();
         self.held[1] = self.held[0].take();
         self.held[0] = Some(frame.clone());
+        true
     }
 }

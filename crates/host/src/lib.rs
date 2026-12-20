@@ -5,6 +5,7 @@
 pub mod config;
 pub mod input;
 pub mod menubar;
+pub mod pacer;
 pub mod rate;
 pub mod server;
 pub mod session;
@@ -29,6 +30,9 @@ pub struct HostConfig {
     pub source: SourceKind,
     /// Native size of the synthetic source.
     pub test_size: (u32, u32),
+    /// Make the synthetic source go static after this many frames (to exercise
+    /// recovery on a screen that has stopped changing). `None`: runs forever.
+    pub test_frame_limit: Option<u32>,
     pub rate_control: RateControl,
     pub min_bitrate_bps: u32,
     pub start_bitrate_bps: u32,
@@ -44,7 +48,13 @@ pub struct HostConfig {
     pub mic_device: String,
     pub mic_buffer_us: u32,
     pub tuning: Tuning,
+    /// Called with every input event received from the client, before it is
+    /// injected. For diagnostics and tests; `None` in normal operation.
+    pub input_observer: Option<InputObserver>,
 }
+
+/// See [`HostConfig::input_observer`].
+pub type InputObserver = Arc<dyn Fn(&opensky_protocol::input::InputEvent) + Send + Sync>;
 
 /// Live numbers about the connected client, for the menu bar and logs.
 #[derive(Debug, Clone, Default)]

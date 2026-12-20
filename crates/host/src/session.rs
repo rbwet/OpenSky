@@ -12,7 +12,8 @@
 //! and nothing copies pixels.
 
 use crate::input::Injector;
-use crate::rate::{Decision, RateConfig, RateController, Sample};
+use crate::pacer::{Action, Inputs, Pacer, Picture};
+use crate::rate::{backlog_budget, Decision, RateConfig, RateController, Sample};
 use crate::slot::{LatestSlot, Take};
 use crate::{HostConfig, SharedStatus, SourceKind};
 use anyhow::{bail, Context, Result};
@@ -33,11 +34,18 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify};
 
-/// Minimum spacing between forced keyframes. Requests arriving faster than
-/// this are coalesced; each keyframe is a burst the link has to absorb.
-const KEYFRAME_MIN_INTERVAL_US: u64 = 100_000;
 /// How often the rate controller runs and a heartbeat is sent.
 const CONTROL_INTERVAL: Duration = Duration::from_millis(100);
+/// Replies and heartbeats waiting to be written to the client. Small: if the
+/// client is not reading, they are dropped (pongs and heartbeats are only
+/// useful fresh) rather than piling up in memory.
+const CONTROL_QUEUE: usize = 32;
+/// A control-stream write that makes no progress for this long means the
+/// client has stopped reading; the session is ended.
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Consecutive frames too large to send, at the bitrate floor, before the
+/// session gives up with a diagnostic instead of retrying forever.
+const MAX_OVERSIZED_AT_FLOOR: u32 = 5;
 
 /// State shared between the encoder thread, the encoder's output callback and
 /// the async control tasks. All plain atomics: nothing here can block a frame.
@@ -49,12 +57,15 @@ pub struct Shared {
     frames_sent: AtomicU64,
     bytes_sent: AtomicU64,
     encode_us: AtomicU32,
+    /// Tag of the newest submission that was actually sent (see `FrameTimes::tag`).
+    delivered_tag: AtomicU64,
     /// Frames held back because the send queue had a backlog.
     held_for_congestion: AtomicU64,
     /// Frames the network layer refused (queue full or connection trouble).
     send_refused: AtomicU64,
-    /// Set when a frame could not fit in the send queue even when empty.
-    frame_too_large: AtomicBool,
+    /// Frames that could not be sent at any queue level (too big to fragment
+    /// or to fit the send queue), since the rate loop last looked.
+    frames_too_large: AtomicU32,
     encode_errors: AtomicU64,
     client_frames_lost: AtomicU32,
     client_latency_us: AtomicU32,
@@ -131,7 +142,7 @@ impl Pipeline {
             SourceKind::Test => {
                 let (w, h) = fit_size(cfg.test_size, (max_w, max_h));
                 let (w, h) = (w.max(opensky_capture::pattern::MIN_WIDTH as u32), h.max(opensky_capture::pattern::MIN_HEIGHT as u32));
-                let src = TestSource::start(w, h, fps, sink).context("starting the test source")?;
+                let src = TestSource::start_limited(w, h, fps, cfg.test_frame_limit, sink).context("starting the test source")?;
                 (Source::Test(src), w, h, main_display)
             }
         };
@@ -158,6 +169,14 @@ impl Pipeline {
             match sender.send(&meta, f.keyframe, f.param_sets, f.data) {
                 Ok(sent) => {
                     chain_broken = false;
+                    // This submission made it out; the pacer stops retrying it.
+                    out_shared.delivered_tag.fetch_max(t.tag, Ordering::Relaxed);
+                    if f.keyframe {
+                        // The demand is met only now, by a keyframe that was
+                        // really sent — not when one was merely submitted. (A
+                        // request that arrives later sets the flag again.)
+                        out_shared.force_keyframe.store(false, Ordering::Relaxed);
+                    }
                     out_shared.frames_sent.fetch_add(1, Ordering::Relaxed);
                     out_shared.bytes_sent.fetch_add(sent.bytes as u64, Ordering::Relaxed);
                     let took = f.encode_end_us.saturating_sub(t.encode_start_us).min(u32::MAX as u64) as u32;
@@ -169,8 +188,10 @@ impl Pipeline {
                     chain_broken = true;
                     out_shared.send_refused.fetch_add(1, Ordering::Relaxed);
                     out_shared.force_keyframe.store(true, Ordering::Relaxed);
-                    if matches!(e, SendError::ExceedsCapacity { .. }) {
-                        out_shared.frame_too_large.store(true, Ordering::Relaxed);
+                    // Both mean "this frame can never be sent as produced":
+                    // waiting will not help, the encoder must make it smaller.
+                    if matches!(e, SendError::ExceedsCapacity { .. } | SendError::Unfragmentable(_)) {
+                        out_shared.frames_too_large.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -218,87 +239,63 @@ impl Drop for Pipeline {
     }
 }
 
-/// Bytes of send-queue backlog tolerated before frames are held back: about two
-/// frames at the current bitrate, with a floor so tiny frames do not thrash.
-fn backlog_budget(bitrate_bps: u32, fps: u32) -> usize {
-    ((bitrate_bps as u64 / 8 / fps.max(1) as u64) * 2).max(16 * 1024) as usize
-}
-
 fn encoder_loop(slot: &LatestSlot<CapturedFrame>, encoder: &Encoder, monitor: &SendMonitor, shared: &Shared, source_fps: u32) {
     opensky_mac::thread::set_user_interactive();
+    let mut pacer = Pacer::new(source_fps);
     // The newest captured frame not yet encoded (held for pacing or congestion).
     let mut pending: Option<CapturedFrame> = None;
-    // The last picture encoded, kept so a keyframe can be produced on demand
-    // even when the screen is static and no new frame is coming.
+    // The last picture submitted, kept so it can be submitted again: for a
+    // keyframe on demand, or because it never came out, while the screen is static.
     let mut last: Option<PixelBuffer> = None;
-    let mut next_allowed_us = 0u64;
-    let mut last_forced_us = 0u64;
-    let mut holding = false;
+    let mut tag = 0u64;
 
     loop {
         let now = now_us();
-        let want_key = shared.force_keyframe.load(Ordering::Relaxed) || encoder.chain_broken();
-        let wait = if pending.is_some() || holding {
-            // Something is waiting on pacing or on the queue draining: look again soon.
-            Duration::from_micros(next_allowed_us.saturating_sub(now).clamp(300, 2_000))
-        } else if want_key {
-            Duration::from_micros(KEYFRAME_MIN_INTERVAL_US.saturating_sub(now.saturating_sub(last_forced_us)).clamp(300, 5_000))
-        } else {
-            Duration::from_millis(50)
+        let target_fps = shared.target_fps.load(Ordering::Relaxed).max(1);
+        let inputs = Inputs {
+            now_us: now,
+            pending_captured_us: pending.as_ref().map(|f| f.captured_us),
+            has_last: last.is_some(),
+            want_keyframe: shared.force_keyframe.load(Ordering::Relaxed) || encoder.chain_broken(),
+            backlog_bytes: monitor.backlog(),
+            backlog_budget: backlog_budget(shared.bitrate_bps.load(Ordering::Relaxed)),
+            target_fps,
+            delivered_tag: shared.delivered_tag.load(Ordering::Relaxed),
         };
-        match slot.take(wait) {
-            Take::Item(frame) => pending = Some(frame), // an older pending frame is simply superseded
-            Take::Closed => return,
-            Take::TimedOut => {}
-        }
-
-        let now = now_us();
-        let want_key = shared.force_keyframe.load(Ordering::Relaxed) || encoder.chain_broken();
-        let key_due = want_key && now.saturating_sub(last_forced_us) >= KEYFRAME_MIN_INTERVAL_US;
-        if pending.is_none() && !(key_due && last.is_some()) {
-            holding = false;
-            continue;
-        }
-
-        // Congestion: if earlier frames are still queued, do not add to them.
-        // The pending frame stays put and is replaced by any newer capture, so
-        // when the queue drains we encode the freshest picture, not a backlog.
-        let fps = shared.target_fps.load(Ordering::Relaxed).max(1);
-        if monitor.backlog() > backlog_budget(shared.bitrate_bps.load(Ordering::Relaxed), fps) {
-            if !holding {
-                shared.held_for_congestion.fetch_add(1, Ordering::Relaxed);
-            }
-            holding = true;
-            continue;
-        }
-        holding = false;
-        if now < next_allowed_us && !key_due {
-            continue;
-        }
-
-        let (picture, times) = match pending.take() {
-            Some(f) => (f.pixel_buffer, FrameTimes { display_us: f.display_us, captured_us: f.captured_us, encode_start_us: 0 }),
-            // Static screen, keyframe needed: encode the last picture again.
-            // Stamped "now" so it does not look like an old frame to the client.
-            None => match &last {
-                Some(pb) => (pb.clone(), FrameTimes { display_us: now, captured_us: now, encode_start_us: 0 }),
-                None => continue,
+        match pacer.decide(&inputs) {
+            Action::Wait(timeout) => match slot.take(timeout) {
+                Take::Item(frame) => pending = Some(frame), // an older waiting frame is simply superseded
+                Take::Closed => return,
+                Take::TimedOut => {}
             },
-        };
-        if key_due {
-            shared.force_keyframe.store(false, Ordering::Relaxed);
-            last_forced_us = now;
+            Action::Encode { picture, keyframe } => {
+                let (buffer, mut times) = match (picture, pending.take(), &last) {
+                    (Picture::Pending, Some(f), _) => {
+                        (f.pixel_buffer, FrameTimes { display_us: f.display_us, captured_us: f.captured_us, ..Default::default() })
+                    }
+                    // The previous picture again, stamped "now" so it does not
+                    // look like an old frame in the client's latency figures.
+                    (_, _, Some(buffer)) => (buffer.clone(), FrameTimes { display_us: now, captured_us: now, ..Default::default() }),
+                    _ => continue, // the pacer only asks for what exists
+                };
+                tag += 1;
+                times.tag = tag;
+                pacer.submitted(now, tag, keyframe, target_fps);
+                if encoder.encode(&buffer, times, keyframe).is_err() {
+                    shared.encode_errors.fetch_add(1, Ordering::Relaxed);
+                    // The encoder has marked its own chain broken, which the
+                    // pacer sees as a keyframe demand on the next pass.
+                }
+                last = Some(buffer);
+                shared.held_for_congestion.store(pacer.held_for_congestion(), Ordering::Relaxed);
+                // Pick up a capture that arrived while the encoder was busy.
+                match slot.take(Duration::ZERO) {
+                    Take::Item(frame) => pending = Some(frame),
+                    Take::Closed => return,
+                    Take::TimedOut => {}
+                }
+            }
         }
-        if encoder.encode(&picture, times, key_due).is_err() {
-            shared.encode_errors.fetch_add(1, Ordering::Relaxed);
-            // The encoder marked its own chain broken; make sure we come back
-            // for a keyframe even if no new frame arrives.
-            shared.force_keyframe.store(true, Ordering::Relaxed);
-        }
-        last = Some(picture);
-        // Only pace when the controller has lowered the frame rate; at full
-        // rate the source's own cadence is the pacing and we add no delay.
-        next_allowed_us = if fps >= source_fps { 0 } else { now + (1_000_000 / fps as u64).saturating_sub(1_000) };
     }
 }
 
@@ -315,73 +312,48 @@ pub struct SessionParams {
 }
 
 /// Runs a session to completion. Returns when the client disconnects, the
-/// session is replaced, or something fails.
+/// session is replaced, or something fails. Whatever the reason, the pipeline
+/// is torn down on a blocking thread before this returns.
 pub async fn run(p: SessionParams) -> Result<()> {
     let SessionParams { conn, mut ctrl_send, ctrl_recv, client_name, request, cfg, status, mut cancel } = p;
-    let remote = conn.remote_address();
 
-    // Starting capture and the encoder blocks (system round trips); keep it off the async workers.
-    let pipeline = {
+    // Starting capture and the encoder blocks (system round trips), so it runs
+    // off the async workers. It cannot be interrupted, but a session that is
+    // cancelled meanwhile still waits for it — so that whatever was started is
+    // properly torn down rather than leaked.
+    let starting = {
         let (conn, cfg, request) = (conn.clone(), cfg.clone(), request.clone());
-        tokio::task::spawn_blocking(move || Pipeline::start(conn, &cfg, &request)).await?
+        tokio::task::spawn_blocking(move || Pipeline::start(conn, &cfg, &request))
     };
-    let pipeline = match pipeline {
-        Ok(p) => p,
+    let pipeline = match starting.await? {
+        Ok(pipeline) => pipeline,
         Err(e) => {
             let reason = format!("{e:#}");
-            let _ = write_msg(&mut ctrl_send, &HostMsg::Rejected { reason: reason.clone() }).await;
-            let _ = ctrl_send.finish();
-            let _ = tokio::time::timeout(Duration::from_secs(1), ctrl_send.stopped()).await;
+            // Best effort, and bounded: a client that is not reading must not
+            // be able to hold the session (and whoever waits on it) hostage.
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                let _ = write_msg(&mut ctrl_send, &HostMsg::Rejected { reason: reason.clone() }).await;
+                let _ = ctrl_send.finish();
+                let _ = ctrl_send.stopped().await;
+            })
+            .await;
             conn.close(2u32.into(), b"could not start streaming");
             bail!("could not start streaming for {client_name}: {reason}");
         }
     };
 
-    let injector = if cfg.allow_input && opensky_mac::cg::has_accessibility_access() { Injector::new(pipeline.display_id) } else { None };
-    let info = StreamInfo {
-        codec: request.codec,
-        width: pipeline.width,
-        height: pipeline.height,
-        fps: pipeline.fps,
-        bitrate_kbps: pipeline.rate.start_bps / 1000,
-        host_name: cfg.host_name.clone(),
-        input_enabled: injector.is_some(),
-    };
-    tracing::info!(
-        client = %client_name, %remote, codec = ?info.codec, width = info.width, height = info.height, fps = info.fps,
-        hardware = ?pipeline.encoder.is_hardware(), low_latency_rc = pipeline.encoder.low_latency_rate_control(),
-        input = info.input_enabled, "session started"
-    );
-    write_msg(&mut ctrl_send, &HostMsg::Welcome { version: opensky_protocol::PROTOCOL_VERSION, info: info.clone() }).await?;
-
-    let shared = pipeline.shared.clone();
     let playback: Arc<Mutex<Option<Playback>>> = Arc::new(Mutex::new(None));
-    let (tx, mut rx) = mpsc::unbounded_channel::<HostMsg>();
-
-    let writer = async {
-        while let Some(msg) = rx.recv().await {
-            write_msg(&mut ctrl_send, &msg).await?;
-        }
-        anyhow::Ok(())
-    };
-    let control = control_loop(ctrl_recv, tx.clone(), &pipeline, &cfg, playback.clone());
-    let input = input_loop(conn.clone(), injector);
-    let audio = audio_loop(conn.clone(), playback.clone());
-    let rate = rate_loop(conn.clone(), &pipeline, tx.clone(), &status, &client_name, &info);
-
+    let serve = serve(&conn, ctrl_send, ctrl_recv, &pipeline, &cfg, &status, &client_name, &request, playback.clone());
     let result = tokio::select! {
-        r = writer => r.context("control stream (write)"),
-        r = control => r.context("control stream (read)"),
-        r = input => r.context("input stream"),
-        r = audio => r,
-        r = rate => r,
+        r = serve => r,
         reason = conn.closed() => { tracing::info!(client = %client_name, %reason, "client disconnected"); Ok(()) }
         _ = cancel.changed() => { tracing::info!(client = %client_name, "session replaced or host shutting down"); Ok(()) }
-        _ = shared.source_stopped.notified() => {
-            Err(anyhow::anyhow!(shared.stop_reason.lock().take().unwrap_or_else(|| "frame source stopped".into())))
+        _ = pipeline.shared.source_stopped.notified() => {
+            Err(anyhow::anyhow!(pipeline.shared.stop_reason.lock().take().unwrap_or_else(|| "frame source stopped".into())))
         }
     };
 
+    // The single exit path: every way out of the session ends up here.
     conn.close(0u32.into(), b"session ended");
     status.lock().client = None;
     // Teardown joins a thread and talks to the WindowServer: not on an async worker.
@@ -394,9 +366,66 @@ pub async fn run(p: SessionParams) -> Result<()> {
     result
 }
 
+/// The body of a session, once the pipeline is running. Dropped (cancelled) by
+/// `run` when the session ends for any other reason.
+#[allow(clippy::too_many_arguments)]
+async fn serve(
+    conn: &quinn::Connection,
+    mut ctrl_send: quinn::SendStream,
+    ctrl_recv: quinn::RecvStream,
+    pipeline: &Pipeline,
+    cfg: &Arc<HostConfig>,
+    status: &SharedStatus,
+    client_name: &str,
+    request: &StreamRequest,
+    playback: Arc<Mutex<Option<Playback>>>,
+) -> Result<()> {
+    let injector = if cfg.allow_input && opensky_mac::cg::has_accessibility_access() { Injector::new(pipeline.display_id) } else { None };
+    let info = StreamInfo {
+        codec: request.codec,
+        width: pipeline.width,
+        height: pipeline.height,
+        fps: pipeline.fps,
+        bitrate_kbps: pipeline.rate.start_bps / 1000,
+        host_name: cfg.host_name.clone(),
+        input_enabled: injector.is_some(),
+    };
+    tracing::info!(
+        client = %client_name, remote = %conn.remote_address(), codec = ?info.codec, width = info.width, height = info.height,
+        fps = info.fps, hardware = ?pipeline.encoder.is_hardware(), low_latency_rc = pipeline.encoder.low_latency_rate_control(),
+        input = info.input_enabled, "session started"
+    );
+    let welcome = HostMsg::Welcome { version: opensky_protocol::PROTOCOL_VERSION, info: info.clone() };
+    tokio::time::timeout(CONTROL_WRITE_TIMEOUT, write_msg(&mut ctrl_send, &welcome))
+        .await
+        .context("the client did not accept the Welcome message")??;
+
+    let (tx, mut rx) = mpsc::channel::<HostMsg>(CONTROL_QUEUE);
+    let writer = async {
+        while let Some(msg) = rx.recv().await {
+            tokio::time::timeout(CONTROL_WRITE_TIMEOUT, write_msg(&mut ctrl_send, &msg))
+                .await
+                .context("the client stopped reading the control stream")??;
+        }
+        anyhow::Ok(())
+    };
+    let control = control_loop(ctrl_recv, tx.clone(), pipeline, cfg, playback.clone());
+    let input = input_loop(conn.clone(), injector, cfg.input_observer.clone());
+    let audio = audio_loop(conn.clone(), playback);
+    let rate = rate_loop(conn.clone(), pipeline, tx.clone(), status, client_name, &info);
+
+    tokio::select! {
+        r = writer => r.context("control stream (write)"),
+        r = control => r.context("control stream (read)"),
+        r = input => r.context("input stream"),
+        r = audio => r,
+        r = rate => r,
+    }
+}
+
 async fn control_loop(
     mut recv: quinn::RecvStream,
-    tx: mpsc::UnboundedSender<HostMsg>,
+    tx: mpsc::Sender<HostMsg>,
     pipeline: &Pipeline,
     cfg: &Arc<HostConfig>,
     playback: Arc<Mutex<Option<Playback>>>,
@@ -408,8 +437,10 @@ async fn control_loop(
         };
         match msg {
             ClientMsg::Ping { client_us } => {
-                // Answered inline with the freshest possible host timestamp.
-                let _ = tx.send(HostMsg::Pong { client_us, host_us: now_us() });
+                // Stamped now, with the freshest possible host time. If the
+                // client is not draining replies the pong is dropped: a stale
+                // one is useless for clock sync, and nothing may queue without bound.
+                let _ = tx.try_send(HostMsg::Pong { client_us, host_us: now_us() });
             }
             ClientMsg::RequestKeyframe => {
                 shared.force_keyframe.store(true, Ordering::Relaxed);
@@ -438,7 +469,8 @@ async fn control_loop(
                 } else {
                     tracing::warn!(%detail, "mic passthrough unavailable");
                 }
-                let _ = tx.send(HostMsg::MicStatus { ok, detail });
+                // Worth waiting for (briefly): the client acts on this one.
+                let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, tx.send(HostMsg::MicStatus { ok, detail })).await;
             }
             ClientMsg::Bye => return Ok(()),
             ClientMsg::Hello { .. } => bail!("unexpected second Hello"),
@@ -457,6 +489,7 @@ async fn start_mic(format: &MicFormat, cfg: &Arc<HostConfig>, playback: &Arc<Mut
         device: cfg.mic_device.clone(),
         target_buffer_us: cfg.mic_buffer_us,
         max_buffer_us: (cfg.mic_buffer_us * 4).max(40_000),
+        frame_us: format.frame_us,
         ..PlaybackConfig::default()
     };
     let old = playback.lock().take();
@@ -470,13 +503,20 @@ async fn start_mic(format: &MicFormat, cfg: &Arc<HostConfig>, playback: &Arc<Mut
     Ok(detail)
 }
 
-async fn input_loop(conn: quinn::Connection, mut injector: Option<Injector>) -> Result<()> {
+async fn input_loop(
+    conn: quinn::Connection,
+    mut injector: Option<Injector>,
+    observer: Option<crate::InputObserver>,
+) -> Result<()> {
     let mut recv = match conn.accept_uni().await {
         Ok(r) => r,
         Err(_) => return Ok(()), // connection closed before the client opened it
     };
     let result = async {
         while let Some(event) = read_msg::<InputEvent>(&mut recv).await? {
+            if let Some(observe) = &observer {
+                observe(&event);
+            }
             if let Some(inj) = injector.as_mut() {
                 inj.handle(&event, now_us());
             }
@@ -488,7 +528,11 @@ async fn input_loop(conn: quinn::Connection, mut injector: Option<Injector>) -> 
     if let Some(inj) = injector.as_mut() {
         inj.release_all();
     }
-    result
+    result?;
+    // The client finished its input stream cleanly. That ends input, not the
+    // session: video keeps flowing until the connection itself closes.
+    std::future::pending::<()>().await;
+    Ok(())
 }
 
 async fn audio_loop(conn: quinn::Connection, playback: Arc<Mutex<Option<Playback>>>) -> Result<()> {
@@ -511,7 +555,7 @@ async fn audio_loop(conn: quinn::Connection, playback: Arc<Mutex<Option<Playback
 async fn rate_loop(
     conn: quinn::Connection,
     pipeline: &Pipeline,
-    tx: mpsc::UnboundedSender<HostMsg>,
+    tx: mpsc::Sender<HostMsg>,
     status: &SharedStatus,
     client_name: &str,
     info: &StreamInfo,
@@ -527,6 +571,7 @@ async fn rate_loop(
     let mut history: VecDeque<(u64, u64)> = VecDeque::with_capacity(12);
     let mut last_log_us = now_us();
     let mut last_refused = 0u64;
+    let mut oversized_at_floor = 0u32;
 
     loop {
         ticker.tick().await;
@@ -546,8 +591,26 @@ async fn rate_loop(
         prev_bytes = bytes;
 
         let mut decision = controller.update(&sample);
-        if shared.frame_too_large.swap(false, Ordering::Relaxed) {
+        let too_large = shared.frames_too_large.swap(0, Ordering::Relaxed);
+        if too_large > 0 {
+            if controller.at_floor() {
+                // Already as small as the bitrate can make them, and they
+                // still cannot be sent. Retrying forever would leave the
+                // client connected to a stream that never starts.
+                oversized_at_floor += too_large;
+                if oversized_at_floor >= MAX_OVERSIZED_AT_FLOOR {
+                    bail!(
+                        "encoded frames are too large to send even at the minimum bitrate ({} kbps) at {}x{}; \
+                         ask for a smaller stream (--max-size) or raise the host's send buffer",
+                        controller.current().bitrate_bps / 1000,
+                        info.width,
+                        info.height
+                    );
+                }
+            }
             decision = controller.frame_too_large(now).or(decision);
+        } else if shared.frames_sent.load(Ordering::Relaxed) > 0 && sample.sent_bytes > 0 {
+            oversized_at_floor = 0;
         }
         if let Some(Decision { bitrate_bps, fps }) = decision {
             pipeline.encoder.set_bitrate(bitrate_bps);
@@ -568,16 +631,16 @@ async fn rate_loop(
         };
         let current = controller.current();
         let encode_us = shared.encode_us.load(Ordering::Relaxed);
-        if tx
-            .send(HostMsg::Heartbeat {
-                last_frame_id: pipeline.monitor.last_frame_id(),
-                bitrate_kbps: current.bitrate_bps / 1000,
-                fps: measured_fps,
-                encode_us,
-            })
-            .is_err()
-        {
-            return Ok(());
+        // Coalesced by dropping: if the queue is full the client is behind on
+        // heartbeats anyway, and the next one supersedes this.
+        match tx.try_send(HostMsg::Heartbeat {
+            last_frame_id: pipeline.monitor.last_frame_id(),
+            bitrate_kbps: current.bitrate_bps / 1000,
+            fps: measured_fps,
+            encode_us,
+        }) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
         }
 
         let client_latency_us = shared.client_latency_us.load(Ordering::Relaxed);
@@ -614,16 +677,3 @@ async fn rate_loop(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::backlog_budget;
-
-    #[test]
-    fn backlog_budget_is_about_two_frames() {
-        // 12 Mbps at 60 fps = 25 kB per frame.
-        assert_eq!(backlog_budget(12_000_000, 60), 50_000);
-        // Low bitrates get a floor so one ordinary frame does not stall the encoder.
-        assert_eq!(backlog_budget(500_000, 60), 16 * 1024);
-        assert_eq!(backlog_budget(8_000_000, 0), 2_000_000, "fps of zero does not divide by zero");
-    }
-}
