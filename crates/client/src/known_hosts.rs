@@ -70,15 +70,16 @@ impl KnownHosts {
         // `create_new` refuses to follow a symlink or reuse an existing file.
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         let tmp = self.path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
-        let written = (|| -> Result<()> {
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-            Ok(())
-        })();
+        // Creation comes first and on its own: if it fails (say the name is
+        // taken) there is nothing of ours to clean up, and we must not remove
+        // whatever is already there.
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        // From here on the temporary file is ours to remove on failure.
+        let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+        drop(f);
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+            return Err(e).with_context(|| format!("writing {}", tmp.display()));
         }
         std::fs::rename(&tmp, &self.path).with_context(|| format!("replacing {}", self.path.display())).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);

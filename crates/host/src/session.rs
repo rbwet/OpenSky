@@ -66,6 +66,10 @@ pub struct Shared {
     /// Frames that could not be sent at any queue level (too big to fragment
     /// or to fit the send queue), since the rate loop last looked.
     frames_too_large: AtomicU32,
+    /// How many such frames in a row, with no frame sent in between. Kept by
+    /// the (serialised) output callback, so the order of successes and
+    /// failures is exact.
+    consecutive_too_large: AtomicU32,
     encode_errors: AtomicU64,
     client_frames_lost: AtomicU32,
     client_latency_us: AtomicU32,
@@ -171,6 +175,7 @@ impl Pipeline {
                     chain_broken = false;
                     // This submission made it out; the pacer stops retrying it.
                     out_shared.delivered_tag.fetch_max(t.tag, Ordering::Relaxed);
+                    out_shared.consecutive_too_large.store(0, Ordering::Relaxed);
                     if f.keyframe {
                         // The demand is met only now, by a keyframe that was
                         // really sent — not when one was merely submitted. (A
@@ -192,6 +197,7 @@ impl Pipeline {
                     // waiting will not help, the encoder must make it smaller.
                     if matches!(e, SendError::ExceedsCapacity { .. } | SendError::Unfragmentable(_)) {
                         out_shared.frames_too_large.fetch_add(1, Ordering::Relaxed);
+                        out_shared.consecutive_too_large.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -571,7 +577,6 @@ async fn rate_loop(
     let mut history: VecDeque<(u64, u64)> = VecDeque::with_capacity(12);
     let mut last_log_us = now_us();
     let mut last_refused = 0u64;
-    let mut oversized_at_floor = 0u32;
 
     loop {
         ticker.tick().await;
@@ -591,14 +596,13 @@ async fn rate_loop(
         prev_bytes = bytes;
 
         let mut decision = controller.update(&sample);
-        let too_large = shared.frames_too_large.swap(0, Ordering::Relaxed);
-        if too_large > 0 {
+        if shared.frames_too_large.swap(0, Ordering::Relaxed) > 0 {
             if controller.at_floor() {
-                // Already as small as the bitrate can make them, and they
-                // still cannot be sent. Retrying forever would leave the
-                // client connected to a stream that never starts.
-                oversized_at_floor += too_large;
-                if oversized_at_floor >= MAX_OVERSIZED_AT_FLOOR {
+                // Already as small as the bitrate can make them, and several
+                // in a row (with nothing sent in between) still cannot be
+                // sent. Retrying forever would leave the client connected to
+                // a stream that never starts.
+                if shared.consecutive_too_large.load(Ordering::Relaxed) >= MAX_OVERSIZED_AT_FLOOR {
                     bail!(
                         "encoded frames are too large to send even at the minimum bitrate ({} kbps) at {}x{}; \
                          ask for a smaller stream (--max-size) or raise the host's send buffer",
@@ -609,8 +613,6 @@ async fn rate_loop(
                 }
             }
             decision = controller.frame_too_large(now).or(decision);
-        } else if shared.frames_sent.load(Ordering::Relaxed) > 0 && sample.sent_bytes > 0 {
-            oversized_at_floor = 0;
         }
         if let Some(Decision { bitrate_bps, fps }) = decision {
             pipeline.encoder.set_bitrate(bitrate_bps);

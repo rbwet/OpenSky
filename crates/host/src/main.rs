@@ -40,6 +40,9 @@ mod cli {
         Cubic,
     }
 
+    /// Longest the process waits for the server to shut down cleanly on exit.
+    const EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
     /// OpenSky host: stream this Mac's screen with minimal latency.
     #[derive(Parser, Debug)]
     #[command(version, about)]
@@ -260,20 +263,30 @@ mod cli {
             });
         }
 
-        // Menu-bar mode: AppKit owns the main thread; Ctrl-C still works when
-        // launched from a terminal.
+        // Menu-bar mode: AppKit owns the main thread. Both ways out — Ctrl-C
+        // from a terminal and Quit from the menu — stop the server and wait
+        // for it to finish before the process exits, so a session is always
+        // torn down properly and no key or button is left held on this Mac.
+        let serve = Arc::new(tokio::sync::Mutex::new(Some(serve)));
+        async fn stop_server(shutdown: watch::Sender<bool>, serve: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<anyhow::Result<()>>>>>) {
+            let _ = shutdown.send(true);
+            let Some(task) = serve.lock().await.take() else { return };
+            // The server gives a session 10 s to stop; allow a little more
+            // than that before giving up on a clean exit.
+            if tokio::time::timeout(EXIT_TIMEOUT, task).await.is_err() {
+                tracing::error!("the server did not shut down within {EXIT_TIMEOUT:?}; exiting anyway");
+            }
+        }
         {
-            let shutdown = shutdown_tx.clone();
+            let (shutdown, serve) = (shutdown_tx.clone(), serve.clone());
             runtime.spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
-                    let _ = shutdown.send(true);
-                    // Give sessions a moment to release keys and close, then leave.
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    tracing::info!("shutting down");
+                    stop_server(shutdown, serve).await;
                     std::process::exit(0);
                 }
             });
         }
-        let serve = std::cell::RefCell::new(Some(serve));
         let handle = runtime.handle().clone();
         opensky_host::menubar::run(opensky_host::menubar::MenuModel {
             status,
@@ -281,14 +294,7 @@ mod cli {
             token: cfg_token,
             fingerprint: fingerprint.to_string(),
             needs_screen_recording: source == SourceKind::Screen,
-            on_quit: Box::new(move || {
-                let _ = shutdown_tx.send(true);
-                // Wait (briefly) for the session to be torn down so no key or
-                // button is left held on this Mac.
-                if let Some(task) = serve.borrow_mut().take() {
-                    let _ = handle.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), task).await });
-                }
-            }),
+            on_quit: Box::new(move || handle.block_on(stop_server(shutdown_tx.clone(), serve.clone()))),
         });
         Ok(())
     }

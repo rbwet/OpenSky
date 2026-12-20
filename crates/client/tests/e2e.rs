@@ -58,7 +58,11 @@ fn start_host(rate_control: RateControl, size: (u32, u32), frame_limit: Option<u
         max_fps: 120,
         queue_depth: 3,
         keyframe_interval_s: None,
-        allow_input: true,
+        // Never inject into the desktop the tests run on. Input events are
+        // still received and handed to `input_observer`, which is what the
+        // tests assert on; they just must not reach CGEventPost (they would
+        // type into, and drag things around in, whatever app has focus).
+        allow_input: false,
         allow_mic: false,
         mic_device: "BlackHole".into(),
         mic_buffer_us: 10_000,
@@ -461,6 +465,10 @@ async fn a_new_client_takes_over_the_session() {
 async fn input_reaches_the_host_in_order() {
     let host = start_host(RateControl::LowLatency, (1280, 720), None);
     let (session, _) = connect(client_config(&host, Codec::H264, 60), &Recorder::default()).await;
+    // Guard rail: this test sends a real key press and a real drag. They must
+    // only ever be observed, never injected, whatever permissions the test
+    // process happens to have.
+    assert!(!session.info.input_enabled, "the test host must not inject input into the real desktop");
     assert!(eventually(Duration::from_secs(3), || session.frames_presented() > 10).await);
     let before = session.frames_presented();
 

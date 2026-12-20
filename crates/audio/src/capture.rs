@@ -92,6 +92,9 @@ struct Encoder<F: FnMut(&[u8], u64)> {
     packet: Vec<u8>,
     on_packet: F,
     discarded: Arc<AtomicU64>,
+    /// The audio thread's overrun counter, and its value at the last pump.
+    overruns: Arc<AtomicU64>,
+    overruns_seen: u64,
     /// Capture time given to the previous packet, to keep timestamps monotonic.
     last_capture_us: u64,
 }
@@ -100,6 +103,20 @@ impl<F: FnMut(&[u8], u64)> Encoder<F> {
     /// Drains whatever the ring holds. Returns false if it was empty.
     fn pump(&mut self) -> bool {
         let mut available = self.consumer.slots();
+        // If the ring overflowed since last time, the audio thread threw away
+        // the *newest* samples, so what is in the ring is the oldest part of
+        // a long stall — speech from possibly a second ago. None of it may be
+        // sent as if it were current: drop it all and start from fresh input.
+        let overruns = self.overruns.load(Ordering::Relaxed);
+        if overruns != self.overruns_seen {
+            self.overruns_seen = overruns;
+            if let Ok(chunk) = self.consumer.read_chunk(available) {
+                chunk.commit_all();
+                self.discarded.fetch_add(available as u64, Ordering::Relaxed);
+            }
+            self.pending.clear();
+            return true;
+        }
         if available == 0 {
             return false;
         }
@@ -205,6 +222,8 @@ impl MicCapture {
             packet: vec![0u8; 1500],
             on_packet,
             discarded: discarded.clone(),
+            overruns: overruns.clone(),
+            overruns_seen: 0,
             last_capture_us: 0,
         };
         let worker_stop = stop.clone();
@@ -322,23 +341,28 @@ mod tests {
     }
 
     fn pipeline(device_rate: u32, channels: usize, frame_us: u32) -> Rig<impl FnMut(&[u8], u64)> {
+        let packets: Packets = Arc::default();
+        let sink = packets.clone();
+        pipeline_with(device_rate, channels, frame_us, packets, move |p: &[u8], t: u64| sink.lock().unwrap().push((p.len(), t)))
+    }
+
+    fn pipeline_with<F: FnMut(&[u8], u64)>(device_rate: u32, channels: usize, frame_us: u32, packets: Packets, on_packet: F) -> Rig<F> {
         let (producer, consumer) = rtrb::RingBuffer::<f32>::new((device_rate as usize / 5).max(4096));
         let overruns = Arc::new(AtomicU64::new(0));
         let discarded = Arc::new(AtomicU64::new(0));
-        let packets: Packets = Arc::default();
-        let sink = packets.clone();
-        let frame = frame_samples(frame_us);
         let enc = Encoder {
             consumer,
             resampler: Resampler::new(device_rate, SAMPLE_RATE),
             encoder: new_encoder(32_000).unwrap(),
             device_rate,
-            frame,
+            frame: frame_samples(frame_us),
             scratch: Vec::new(),
             pending: Vec::new(),
             packet: vec![0u8; 1500],
-            on_packet: move |p: &[u8], t: u64| sink.lock().unwrap().push((p.len(), t)),
+            on_packet,
             discarded: discarded.clone(),
+            overruns: overruns.clone(),
+            overruns_seen: 0,
             last_capture_us: 0,
         };
         Rig { rt: RtWriter { producer, channels, overruns: overruns.clone() }, enc, packets, overruns, discarded }
@@ -389,11 +413,50 @@ mod tests {
         assert_eq!(discarded.load(Ordering::Relaxed), (48_000 * 150 / 1000 - 240 * MAX_BACKLOG_FRAMES) as u64);
         assert_eq!(overruns.load(Ordering::Relaxed), 0);
 
-        // And if it stalls for longer than the ring holds, the audio thread
-        // drops the excess rather than blocking.
-        rt.write(&tone(48_000, 1)); // a full second into a 200 ms ring
-        assert!(overruns.load(Ordering::Relaxed) > 30_000);
-        enc.pump();
-        assert_eq!(packets.lock().unwrap().len(), sent + MAX_BACKLOG_FRAMES);
+    }
+
+    /// A stall longer than the ring can hold. The audio thread drops what does
+    /// not fit (it must never block) — which means the ring is left holding
+    /// the *start* of the stall. That audio is stale and must not be sent;
+    /// transmission resumes with what is captured afterwards.
+    #[test]
+    fn after_an_overrun_only_fresh_audio_is_sent() {
+        // Capture the encoded payloads themselves, to tell loud from quiet.
+        let payloads: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let sink = payloads.clone();
+        let Rig { mut rt, mut enc, overruns, discarded, .. } =
+            pipeline_with(48_000, 1, 5_000, Packets::default(), move |p: &[u8], _t: u64| sink.lock().unwrap().push(p.to_vec()));
+        let mean_level = |payloads: &[Vec<u8>]| -> f32 {
+            let mut dec = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap();
+            let mut pcm = vec![0f32; 240];
+            let mut sum = 0f32;
+            for p in payloads {
+                let n = dec.decode_float(p, &mut pcm, false).unwrap();
+                sum += pcm[..n].iter().map(|s| s.abs()).sum::<f32>() / n as f32;
+            }
+            sum / payloads.len().max(1) as f32
+        };
+
+        // One second of LOUD audio arrives while the worker is stalled. Only
+        // the first 200 ms fits in the ring; the rest is dropped at the source.
+        let loud: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.3).sin() * 0.9).collect();
+        rt.write(&loud);
+        assert!(overruns.load(Ordering::Relaxed) > 30_000, "the ring overflowed");
+        // The worker wakes up. Everything in the ring is from the start of the
+        // stall — up to a second old — and none of it is sent.
+        assert!(enc.pump());
+        assert!(payloads.lock().unwrap().is_empty(), "stale audio from before the overrun must not be transmitted");
+        assert!(discarded.load(Ordering::Relaxed) >= 9_000);
+
+        // Now QUIET audio is captured and drained normally: that is what goes out.
+        let quiet: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.3).sin() * 0.05).collect();
+        for block in quiet.chunks(128) {
+            rt.write(block);
+            enc.pump();
+        }
+        let sent = payloads.lock().unwrap().clone();
+        assert!(sent.len() >= 15, "transmission resumed ({} packets)", sent.len());
+        let level = mean_level(&sent);
+        assert!(level < 0.1, "what was sent is the fresh, quiet audio (mean level {level:.3}), not the loud stale audio");
     }
 }

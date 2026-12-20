@@ -48,6 +48,10 @@ impl Default for Tuning {
     }
 }
 
+/// Flow-control window for each reliable stream, in bytes: a few hundred input
+/// events, or several of the largest control messages.
+const STREAM_WINDOW: u32 = 8 * 1024;
+
 pub fn transport_config(tuning: &Tuning) -> Result<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.datagram_send_buffer_size(tuning.datagram_send_buffer);
@@ -60,6 +64,15 @@ pub fn transport_config(tuning: &Tuning) -> Result<quinn::TransportConfig> {
     // Only a handful of streams are ever open (control, input).
     t.max_concurrent_bidi_streams(8u32.into());
     t.max_concurrent_uni_streams(8u32.into());
+    // Streams here carry control messages and input events: tiny, and only
+    // useful fresh. The defaults (megabytes of window) would let seconds of
+    // stale input sit "successfully written" inside QUIC during a network
+    // stall, out of reach of the client's coalescing queue, and replay when
+    // the link returns. Small windows push that backpressure up to the
+    // application quickly. (Datagrams — video and audio — are unaffected.)
+    t.stream_receive_window(STREAM_WINDOW.into());
+    t.receive_window((STREAM_WINDOW * 4).into());
+    t.send_window(STREAM_WINDOW as u64 * 4);
     match tuning.congestion {
         CongestionControl::Bbr => {
             t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));

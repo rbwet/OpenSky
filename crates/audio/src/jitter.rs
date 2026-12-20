@@ -50,11 +50,25 @@ impl PacketDecoder {
         })
     }
 
-    /// Whether `packet` is a mono Opus packet of exactly the negotiated duration.
+    /// Whether `packet` is a structurally valid mono Opus packet of exactly
+    /// the negotiated duration.
     fn is_expected(&self, packet: &[u8]) -> bool {
         !packet.is_empty()
+            && opus::packet::parse(packet).is_ok()
             && opus::packet::get_nb_channels(packet).is_ok_and(|c| c == opus::Channels::Mono)
             && opus::packet::get_nb_samples(packet, SAMPLE_RATE).is_ok_and(|n| n == self.frame)
+    }
+
+    /// Synthesises one packet's worth of audio in place of a missing one.
+    fn conceal_one(&mut self, out: &mut Vec<f32>) {
+        // Opus synthesises as many samples as the buffer it is given, so the
+        // buffer is exactly one packet long (`pcm` is sized to the negotiated
+        // duration). Anything more would be invented audio pushing everything
+        // after it later.
+        if let Ok(n) = self.decoder.decode_float(&[], &mut self.pcm, false) {
+            self.resampler.push(&self.pcm[..n], out);
+            self.counters.concealed.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Decodes `packet` (sequence number `seq`), appending device-rate mono
@@ -77,26 +91,25 @@ impl PacketDecoder {
             let missing = (gap - 1) as u32;
             if (1..=MAX_CONCEALED).contains(&missing) {
                 for _ in 0..missing {
-                    // Opus synthesises as many samples as the buffer it is
-                    // given, so the buffer is exactly one packet long (`pcm`
-                    // is sized to the negotiated duration). Anything more
-                    // would be invented audio pushing everything after it later.
-                    if let Ok(n) = self.decoder.decode_float(&[], &mut self.pcm, false) {
-                        self.resampler.push(&self.pcm[..n], out);
-                        self.counters.concealed.fetch_add(1, Ordering::Relaxed);
-                    }
+                    self.conceal_one(out);
                 }
             }
         }
+        // Whatever happens next, every position up to and including `seq` has
+        // now been accounted for exactly once (played or concealed), so a
+        // later packet can never cause the same gap to be concealed again.
+        self.last_seq = Some(seq);
         match self.decoder.decode_float(packet, &mut self.pcm, false) {
             Ok(n) => {
-                self.last_seq = Some(seq);
                 self.resampler.push(&self.pcm[..n], out);
                 self.counters.packets.fetch_add(1, Ordering::Relaxed);
             }
-            // An undecodable packet is treated as if it never arrived: the
-            // next good one will be preceded by concealment.
-            Err(e) => tracing::debug!("dropping undecodable audio packet: {e}"),
+            // It looked right but would not decode: fill its slot like any
+            // other lost packet, so the timeline does not shift.
+            Err(e) => {
+                tracing::debug!("concealing an undecodable audio packet: {e}");
+                self.conceal_one(out);
+            }
         }
     }
 }
@@ -359,6 +372,36 @@ mod tests {
         dec.push(1, &five[1], &mut out);
         assert_eq!(out.len(), 2 * frame_samples(5_000));
         assert_eq!(c.late.load(Ordering::Relaxed), 0);
+    }
+
+    /// A packet is lost, and the next one is corrupt in a way the up-front
+    /// checks cannot see. The gap must be concealed exactly once — not once
+    /// when the corrupt packet arrives and again when the next good one does.
+    #[test]
+    fn a_corrupt_packet_after_a_loss_does_not_conceal_the_gap_twice() {
+        let frame = frame_samples(5_000);
+        let packets = encode_tone(6, frame);
+        // Same TOC byte as a real packet (so duration and channels check out),
+        // but a body that is not a valid Opus frame.
+        let mut corrupt = packets[2].clone();
+        for b in corrupt.iter_mut().skip(1) {
+            *b = 0xFF;
+        }
+        let c = counters();
+        let mut dec = PacketDecoder::new(SAMPLE_RATE, 5_000, c.clone()).unwrap();
+        let mut out = Vec::new();
+        dec.push(0, &packets[0], &mut out);
+        // 1 is lost; 2 arrives corrupt; 3 arrives fine.
+        dec.push(2, &corrupt, &mut out);
+        dec.push(3, &packets[3], &mut out);
+        // Positions 0..=3 each produced exactly one packet of audio, whether
+        // decoded, concealed (1), or concealed/decoded-as-garbage (2).
+        assert_eq!(out.len(), 4 * frame, "four positions, four packets of audio: nothing doubled, nothing dropped");
+        assert_eq!(c.late.load(Ordering::Relaxed), 0);
+        assert!(out.iter().all(|s| s.is_finite()));
+        // And the stream carries on normally.
+        dec.push(4, &packets[4], &mut out);
+        assert_eq!(out.len(), 5 * frame);
     }
 
     #[test]

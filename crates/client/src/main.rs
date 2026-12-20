@@ -59,7 +59,7 @@ mod app {
     /// ⌘Q. Local shortcuts all use ⌃⌥⇧: Q quits, F toggles full screen.
     // Deliberately not `Debug`: it holds the pairing token.
     #[derive(Parser)]
-    #[command(version, about)]
+    #[command(name = "opensky", version, about)]
     struct Args {
         /// Host to connect to: `name`, `name:port` or an IP address.
         host: Option<String>,
@@ -306,31 +306,57 @@ mod app {
         Ok(token)
     }
 
-    /// Prompts on the terminal with echo turned off.
-    fn prompt_hidden(prompt: &str) -> Result<String> {
-        eprint!("{prompt}");
-        let _ = std::io::stderr().flush();
-        let fd = 0; // stdin
-        // SAFETY: plain termios calls on stdin with a properly sized struct;
-        // the original settings are restored before returning.
-        let original = unsafe {
-            let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
-            if libc::tcgetattr(fd, term.as_mut_ptr()) != 0 {
-                None
-            } else {
+    /// Restores the terminal's settings when dropped, however we leave.
+    struct EchoOff {
+        original: libc::termios,
+    }
+
+    impl EchoOff {
+        /// Turns terminal echo off, or fails: a prompt advertised as hidden
+        /// must never fall back to showing what is typed.
+        fn engage() -> Result<Self> {
+            // SAFETY: termios calls on stdin with a properly sized struct.
+            unsafe {
+                let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
+                if libc::tcgetattr(libc::STDIN_FILENO, term.as_mut_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error()).context("reading terminal settings");
+                }
                 let original = term.assume_init();
                 let mut silent = original;
                 silent.c_lflag &= !libc::ECHO;
-                libc::tcsetattr(fd, libc::TCSANOW, &silent);
-                Some(original)
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &silent) != 0 {
+                    return Err(std::io::Error::last_os_error()).context("turning terminal echo off");
+                }
+                // Believe the terminal, not the return code: check it took effect.
+                let mut check = std::mem::MaybeUninit::<libc::termios>::uninit();
+                if libc::tcgetattr(libc::STDIN_FILENO, check.as_mut_ptr()) != 0 || check.assume_init().c_lflag & libc::ECHO != 0 {
+                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original);
+                    bail!("the terminal would not turn echo off");
+                }
+                Ok(Self { original })
             }
-        };
+        }
+    }
+
+    impl Drop for EchoOff {
+        fn drop(&mut self) {
+            // SAFETY: restoring settings previously read from the same descriptor.
+            if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original) } != 0 {
+                eprintln!("warning: could not restore terminal echo; run `stty echo` if typing stays invisible");
+            }
+        }
+    }
+
+    /// Prompts on the terminal with echo turned off. If echo cannot be turned
+    /// off, nothing is read.
+    fn prompt_hidden(prompt: &str) -> Result<String> {
+        let guard = EchoOff::engage().context("cannot hide the pairing token as you type it; use --token-file instead")?;
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
         let mut line = String::new();
         let read = std::io::stdin().read_line(&mut line);
-        if let Some(original) = original {
-            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) };
-            eprintln!();
-        }
+        drop(guard);
+        eprintln!();
         read.context("reading the pairing token")?;
         Ok(line)
     }
