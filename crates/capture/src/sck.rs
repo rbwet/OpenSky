@@ -102,8 +102,11 @@ define_class!(
     unsafe impl NSObjectProtocol for StreamOutput {}
 
     unsafe impl SCStreamOutput for StreamOutput {
+        // The stream argument is taken as a raw pointer and never touched: the
+        // handler has no use for it, and this way no `&SCStream` is ever
+        // formed from whatever the caller passed.
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
-        fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+        fn did_output(&self, _stream: *mut SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
             if kind != SCStreamOutputType::Screen {
                 return;
             }
@@ -130,7 +133,7 @@ define_class!(
 
     unsafe impl SCStreamDelegate for StreamOutput {
         #[unsafe(method(stream:didStopWithError:))]
-        fn did_stop(&self, _stream: &SCStream, error: &NSError) {
+        fn did_stop(&self, _stream: *mut SCStream, error: &NSError) {
             (self.ivars().on_stop)(error.localizedDescription().to_string());
         }
     }
@@ -402,10 +405,14 @@ mod tests {
     /// Objective-C message to the registered output object.
     fn deliver(out: &StreamOutput, sbuf: &CfOwned, kind: SCStreamOutputType) {
         unsafe {
+            // `sbuf` was created by CoreMedia in `sample()`, so this is a real CMSampleBuffer.
             let sample = &*(sbuf.as_ptr() as *const CMSampleBuffer);
-            // The stream argument is never used by the handler; any object will do.
-            let stream = &*(out as *const StreamOutput as *const SCStream);
-            let _: () = msg_send![out, stream: stream, didOutputSampleBuffer: sample, ofType: kind];
+            // No stream exists in a test (creating one needs Screen Recording
+            // permission). The handler takes the argument as a raw pointer and
+            // never dereferences it, so null is passed rather than pretending
+            // some other object is an SCStream.
+            let no_stream: *mut SCStream = std::ptr::null_mut();
+            let _: () = msg_send![out, stream: no_stream, didOutputSampleBuffer: sample, ofType: kind];
         }
     }
 
@@ -492,8 +499,8 @@ mod tests {
         let out = output(Arc::default(), stops.clone());
         unsafe {
             let error = NSError::errorWithDomain_code_userInfo(&objc2_foundation::NSString::from_str("OpenSkyTest"), -3817, None);
-            let stream = &*(&*out as *const StreamOutput as *const SCStream);
-            let _: () = msg_send![&*out, stream: stream, didStopWithError: &*error];
+            let no_stream: *mut SCStream = std::ptr::null_mut();
+            let _: () = msg_send![&*out, stream: no_stream, didStopWithError: &*error];
         }
         let stops = stops.lock();
         assert_eq!(stops.len(), 1);

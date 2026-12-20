@@ -54,7 +54,8 @@ two were measured with `--headless`, which decodes but presents nothing.
 is zero by construction. Real capture is not.
 ² Every other stage is the difference of two readings of one clock. The network stage is what remains of
 the total once those are subtracted, so it also absorbs any error in the estimated offset between the two
-machines' clocks (none here: same machine).
+machines' clocks. Here both ends share one clock, so that error is only the estimator's own (well under
+the 0.2 ms shown).
 
 What that figure does **not** include, and what to expect on top of it in real use:
 
@@ -186,7 +187,8 @@ your terminal (Terminal, iTerm, …); if you use the bundles from `scripts/bundl
 | Screen Recording | Capturing the screen | System Settings → Privacy & Security → Screen & System Audio Recording |
 | Accessibility | Injecting keyboard and mouse | System Settings → Privacy & Security → Accessibility |
 
-The host asks for both on first start and its menu shows their state (clicking a "NOT granted" line opens
+With the default settings the host asks for both on first start (it skips Accessibility with `--no-input`
+or `--source test`, and Screen Recording with `--source test`), and its menu shows their state (clicking a "NOT granted" line opens
 the right settings pane). **Restart the host after granting.** Without Screen Recording, clients are
 refused with an explanation; without Accessibility, clients connect view-only and are told so.
 
@@ -194,7 +196,7 @@ macOS shows a recording indicator in the menu bar while the screen is being capt
 versions periodically asks you to re-confirm screen recording access. Both are the system working as
 designed.
 
-**On the client:** only Microphone, and only if you use `--mic`.
+**On the client:** Microphone, and only if you use `--mic` — plus, for the bundled app, Local Network:
 
 **Local Network (bundled apps).** On recent macOS a bundled app that talks to other devices on your LAN is
 asked for Local Network access the first time, on either machine; allow it, or connections on the LAN
@@ -264,7 +266,8 @@ plays your voice into the device's output side; apps pick its input side as thei
 2. On A: `opensky <B> --mic` (macOS will ask to allow microphone access the first time).
 3. The client prints `mic: playing into "BlackHole 2ch" …` when the path is up. If the host cannot or will
    not play it (no such device, or started with `--no-mic`) the client says why and **stops capturing your
-   microphone**.
+   microphone**. (Capture starts when you connect, so up to a moment of audio can reach the host before
+   its refusal arrives; the host discards it.)
 4. Talk. Skydive on B hears you.
 
 The audio path and what it costs:
@@ -373,6 +376,8 @@ Only one client is connected at a time; a newly authenticated client takes over 
 - **Revoking a token.** The host reads the token once, when it starts. To revoke a leaked one:
   1. **Quit the running host** (menu bar → Quit, or Ctrl-C). This also disconnects whoever is connected.
   2. Run `opensky-host --reset-token` — it writes a new token, prints the new pairing details and exits.
+     If the host runs with `--state-dir`, pass the **same** `--state-dir` here, or you will rotate the
+     token of a different (default) host and leave the leaked one valid.
   3. Start the host again.
 
   Running `--reset-token` while a host is still running changes the file but **not** that host: it keeps
@@ -439,7 +444,8 @@ cargo run --release -p opensky-capture --example capture_probe     # capture del
 - **ScreenCaptureKit queue depth is 3**, not the 1–2 one might pick for latency. Depth only matters when
   the consumer is slow; OpenSky always takes the newest frame immediately, and it keeps one surface alive
   to re-encode as a keyframe when the screen is static, which a depth of 1–2 would leave too little room
-  for. Change it with `--queue-depth` and measure with `capture_probe`.
+  for. Change it with `--queue-depth` and measure with `capture_probe`, which takes seconds and queue
+  depth as arguments (`… --example capture_probe 5 3` for five seconds at the host's default depth).
 - **Latency numbers are synthetic-source loopback.** See [What is and isn't verified](#what-is-and-isnt-verified).
 
 ## Roadmap

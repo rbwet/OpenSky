@@ -601,7 +601,7 @@ mod app {
                     eprintln!(
                         "connected to {}: {:?} {}x{} @ {} fps{}",
                         info.host_name, info.codec, info.width, info.height, info.fps,
-                        if info.input_enabled { "" } else { " (view only: the host has no Accessibility permission)" }
+                        if info.input_enabled { "" } else { " (view only: input is disabled on the host)" }
                     );
                     self.session = Some(session);
                     if let Some(secs) = self.duration {

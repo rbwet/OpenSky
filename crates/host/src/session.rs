@@ -597,32 +597,34 @@ async fn rate_loop(
         prev_bytes = bytes;
 
         let mut decision = controller.update(&sample);
-        // The give-up threshold is about failures *at the minimum bitrate*.
-        // Failures on the way down do not count towards it: start the streak
-        // afresh on arriving at the floor.
+        // Frames too large to send at all: shrink them now, and if that is no
+        // longer possible, eventually give up with an explanation.
+        if shared.frames_too_large.swap(0, Ordering::Relaxed) > 0 {
+            // The give-up threshold is about failures *at the minimum bitrate*.
+            // `was_at_floor` is the state those failures happened in (the end
+            // of the previous tick), so failures on the way down never count.
+            if was_at_floor && shared.consecutive_too_large.load(Ordering::Relaxed) >= MAX_OVERSIZED_AT_FLOOR {
+                // Already as small as the bitrate can make them, and several
+                // in a row (with nothing sent in between) still cannot be
+                // sent. Retrying forever would leave the client connected to
+                // a stream that never starts.
+                bail!(
+                    "encoded frames are too large to send even at the minimum bitrate ({} kbps) at {}x{}; \
+                     ask for a smaller stream (--max-size) or raise the host's send buffer",
+                    controller.current().bitrate_bps / 1000,
+                    info.width,
+                    info.height
+                );
+            }
+            decision = controller.frame_too_large(now).or(decision);
+        }
+        // Start the streak afresh on arriving at the floor — judged after
+        // *both* decisions above, since either can be what takes us there.
         let at_floor = controller.at_floor();
         if at_floor && !was_at_floor {
             shared.consecutive_too_large.store(0, Ordering::Relaxed);
         }
         was_at_floor = at_floor;
-        if shared.frames_too_large.swap(0, Ordering::Relaxed) > 0 {
-            if at_floor {
-                // Already as small as the bitrate can make them, and several
-                // in a row (with nothing sent in between) still cannot be
-                // sent. Retrying forever would leave the client connected to
-                // a stream that never starts.
-                if shared.consecutive_too_large.load(Ordering::Relaxed) >= MAX_OVERSIZED_AT_FLOOR {
-                    bail!(
-                        "encoded frames are too large to send even at the minimum bitrate ({} kbps) at {}x{}; \
-                         ask for a smaller stream (--max-size) or raise the host's send buffer",
-                        controller.current().bitrate_bps / 1000,
-                        info.width,
-                        info.height
-                    );
-                }
-            }
-            decision = controller.frame_too_large(now).or(decision);
-        }
         if let Some(Decision { bitrate_bps, fps }) = decision {
             pipeline.encoder.set_bitrate(bitrate_bps);
             pipeline.encoder.set_expected_fps(fps);
