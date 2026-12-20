@@ -577,6 +577,7 @@ async fn rate_loop(
     let mut history: VecDeque<(u64, u64)> = VecDeque::with_capacity(12);
     let mut last_log_us = now_us();
     let mut last_refused = 0u64;
+    let mut was_at_floor = controller.at_floor();
 
     loop {
         ticker.tick().await;
@@ -596,8 +597,16 @@ async fn rate_loop(
         prev_bytes = bytes;
 
         let mut decision = controller.update(&sample);
+        // The give-up threshold is about failures *at the minimum bitrate*.
+        // Failures on the way down do not count towards it: start the streak
+        // afresh on arriving at the floor.
+        let at_floor = controller.at_floor();
+        if at_floor && !was_at_floor {
+            shared.consecutive_too_large.store(0, Ordering::Relaxed);
+        }
+        was_at_floor = at_floor;
         if shared.frames_too_large.swap(0, Ordering::Relaxed) > 0 {
-            if controller.at_floor() {
+            if at_floor {
                 // Already as small as the bitrate can make them, and several
                 // in a row (with nothing sent in between) still cannot be
                 // sent. Retrying forever would leave the client connected to

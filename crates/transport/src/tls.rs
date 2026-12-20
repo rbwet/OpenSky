@@ -49,7 +49,8 @@ impl Default for Tuning {
 }
 
 /// Flow-control window for each reliable stream, in bytes: a few hundred input
-/// events, or several of the largest control messages.
+/// events, or dozens of typical control messages. (This is a window, not a
+/// message size limit: a larger message simply crosses in several windows.)
 const STREAM_WINDOW: u32 = 8 * 1024;
 
 pub fn transport_config(tuning: &Tuning) -> Result<quinn::TransportConfig> {

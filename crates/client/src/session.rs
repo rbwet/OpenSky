@@ -146,7 +146,9 @@ pub struct Session {
     input_writer: Option<tokio::task::JoinHandle<()>>,
     shared: Arc<Shared>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    mic: Option<MicCapture>,
+    /// Shared with the control reader, which stops the microphone if the host
+    /// turns it down.
+    mic: Arc<Mutex<Option<MicCapture>>>,
     stop_decoder: Arc<AtomicBool>,
     decode_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -195,6 +197,7 @@ impl Session {
         let input = Arc::new(InputQueue::new());
         let (frame_tx, frame_rx) = crossbeam_channel::bounded::<QueuedFrame>(DECODE_QUEUE);
         let stop_decoder = Arc::new(AtomicBool::new(false));
+        let mic_slot: Arc<Mutex<Option<MicCapture>>> = Arc::default();
         let mut tasks = Vec::new();
 
         // Decode + present, on a dedicated thread at interactive priority.
@@ -238,7 +241,7 @@ impl Session {
 
         // Control stream reader.
         {
-            let (shared, on_event) = (shared.clone(), on_event.clone());
+            let (shared, on_event, mic_slot) = (shared.clone(), on_event.clone(), mic_slot.clone());
             tasks.push(tokio::spawn(async move {
                 while let Ok(Some(msg)) = read_msg::<HostMsg>(&mut ctrl_recv).await {
                     match msg {
@@ -256,7 +259,17 @@ impl Session {
                                 }
                             }
                         }
-                        HostMsg::MicStatus { ok, detail } => on_event(Event::Mic { ok, detail }),
+                        HostMsg::MicStatus { ok, detail } => {
+                            if !ok {
+                                // The host is not going to play it, so stop
+                                // capturing: "mic unavailable" must mean the
+                                // microphone is off, not that it is still
+                                // being recorded and sent somewhere it is ignored.
+                                let capture = mic_slot.lock().take();
+                                let _ = tokio::task::spawn_blocking(move || drop(capture)).await;
+                            }
+                            on_event(Event::Mic { ok, detail });
+                        }
                         HostMsg::Welcome { .. } | HostMsg::Rejected { .. } => {}
                     }
                 }
@@ -337,23 +350,17 @@ impl Session {
         }
 
         // Microphone.
-        let mic = match config.mic {
-            Some(mic_config) => {
-                let frame_us = mic_config.frame_us;
-                match start_mic(mic_config, conn.clone()) {
-                    Ok(capture) => {
-                        let format = MicFormat { codec: AudioCodec::Opus, sample_rate: SAMPLE_RATE, channels: 1, frame_us };
-                        let _ = ctrl_tx.send(ClientMsg::Mic(Some(format)));
-                        Some(capture)
-                    }
-                    Err(e) => {
-                        on_event(Event::Mic { ok: false, detail: format!("could not open the microphone: {e:#}") });
-                        None
-                    }
+        if let Some(mic_config) = config.mic {
+            let frame_us = mic_config.frame_us;
+            match start_mic(mic_config, conn.clone()) {
+                Ok(capture) => {
+                    *mic_slot.lock() = Some(capture);
+                    let format = MicFormat { codec: AudioCodec::Opus, sample_rate: SAMPLE_RATE, channels: 1, frame_us };
+                    let _ = ctrl_tx.send(ClientMsg::Mic(Some(format)));
                 }
+                Err(e) => on_event(Event::Mic { ok: false, detail: format!("could not open the microphone: {e:#}") }),
             }
-            None => None,
-        };
+        }
 
         Ok(Self {
             info,
@@ -363,7 +370,7 @@ impl Session {
             input_writer: Some(input_writer),
             shared,
             tasks,
-            mic,
+            mic: mic_slot,
             stop_decoder,
             decode_thread: Some(decode_thread),
         })
@@ -406,6 +413,11 @@ impl Session {
         self.shared.present_failures.load(Ordering::Relaxed)
     }
 
+    /// Whether the microphone is currently being captured and sent.
+    pub fn mic_active(&self) -> bool {
+        self.mic.lock().is_some()
+    }
+
     /// Current estimate of `host_clock - client_clock`, once known.
     pub fn clock_offset_us(&self) -> Option<i64> {
         self.shared.clock.lock().offset_us()
@@ -432,7 +444,7 @@ impl Session {
             task.abort();
         }
         // Joining threads blocks; keep that off the async workers.
-        let (mic, decode) = (self.mic.take(), self.decode_thread.take());
+        let (mic, decode) = (self.mic.lock().take(), self.decode_thread.take());
         let _ = tokio::task::spawn_blocking(move || {
             drop(mic);
             if let Some(thread) = decode {

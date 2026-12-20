@@ -85,6 +85,19 @@ extern "C" {
         sample_buffer_out: *mut CMSampleBufferRef,
     ) -> OSStatus;
 
+    pub fn CMVideoFormatDescriptionCreateForImageBuffer(
+        allocator: CFAllocatorRef,
+        image_buffer: CVImageBufferRef,
+        format_description_out: *mut CMFormatDescriptionRef,
+    ) -> OSStatus;
+    pub fn CMSampleBufferCreateReadyWithImageBuffer(
+        allocator: CFAllocatorRef,
+        image_buffer: CVImageBufferRef,
+        format_description: CMFormatDescriptionRef,
+        sample_timing: *const CMSampleTimingInfo,
+        sample_buffer_out: *mut CMSampleBufferRef,
+    ) -> OSStatus;
+
     pub fn CMBlockBufferGetDataLength(bb: CMBlockBufferRef) -> usize;
     pub fn CMBlockBufferGetDataPointer(
         bb: CMBlockBufferRef,

@@ -53,9 +53,15 @@ mod cli {
         /// UDP port to listen on.
         #[arg(long, default_value_t = opensky_protocol::DEFAULT_PORT)]
         port: u16,
-        /// What to stream. `test` is a synthetic animation that needs no permissions.
+        /// What to stream. `test` is a synthetic animation that needs no Screen
+        /// Recording permission. Remote input is off with `test` unless
+        /// --test-input is given: otherwise a client would be controlling the
+        /// real desktop while looking at a synthetic picture.
         #[arg(long, value_enum, default_value_t = SourceArg::Screen)]
         source: SourceArg,
+        /// With --source test, inject remote input into the real desktop anyway.
+        #[arg(long)]
+        test_input: bool,
         /// Native size of the synthetic source, WIDTHxHEIGHT.
         #[arg(long, default_value = "1920x1080")]
         test_size: String,
@@ -101,7 +107,8 @@ mod cli {
         /// Where the host identity and pairing token live.
         #[arg(long)]
         state_dir: Option<PathBuf>,
-        /// Generate a new pairing token (existing clients must be given it).
+        /// Generate a new pairing token and exit. A host that is already
+        /// running keeps accepting the old token until it is restarted.
         #[arg(long)]
         reset_token: bool,
         /// Print the pairing token and the full connect command, then exit.
@@ -176,7 +183,17 @@ mod cli {
         // only on explicit request (here, or via the menu bar's copy items).
         let connect_command = format!("opensky {name}:{} --token {token} --fingerprint {fingerprint}", args.port);
         let cfg_token = token.clone();
-        if args.print_pairing {
+        if args.reset_token {
+            // The token is read once at start-up, so replacing the file does
+            // nothing to a host that is already running — and saying
+            // "regenerated" while one keeps honouring the old token would be
+            // dangerously misleading to someone revoking a leaked credential.
+            println!("A new pairing token has been generated.");
+            println!("IMPORTANT: a host that is already running still accepts the OLD token, and any client");
+            println!("connected to it stays connected. Quit that host now, then start it again.");
+            println!();
+        }
+        if args.print_pairing || args.reset_token {
             println!("fingerprint  {fingerprint}");
             println!("token        {token}");
             println!("connect with {connect_command}");
@@ -186,9 +203,6 @@ mod cli {
         println!("OpenSky host {}", env!("CARGO_PKG_VERSION"));
         println!("  fingerprint  {fingerprint}");
         println!("  pairing      run `opensky-host --print-pairing`{}", if args.headless { "" } else { " or use the menu bar's \"Copy Connect Command\"" });
-        if args.reset_token {
-            println!("  token        regenerated; previously paired clients need the new one");
-        }
 
         let source = match args.source {
             SourceArg::Screen => SourceKind::Screen,
@@ -201,7 +215,13 @@ mod cli {
                  Enable it in System Settings → Privacy & Security → Screen & System Audio Recording, then restart."
             );
         }
-        if !args.no_input && !cg::has_accessibility_access() {
+        // With the synthetic source the client cannot see the real desktop, so
+        // letting it type and click there is off unless explicitly asked for.
+        let allow_input = !args.no_input && (source == SourceKind::Screen || args.test_input);
+        if source == SourceKind::Test && !args.no_input && !args.test_input {
+            tracing::info!("synthetic source: remote input is disabled (pass --test-input to inject into the real desktop)");
+        }
+        if allow_input && !cg::has_accessibility_access() {
             cg::request_accessibility_access();
             tracing::warn!(
                 "Accessibility permission is not granted; remote keyboard and mouse input will be ignored. \
@@ -232,7 +252,7 @@ mod cli {
             max_fps: args.max_fps.clamp(1, 240),
             queue_depth: args.queue_depth.clamp(1, 8),
             keyframe_interval_s: args.keyframe_interval.filter(|s| *s > 0),
-            allow_input: !args.no_input,
+            allow_input,
             allow_mic: !args.no_mic,
             mic_device: args.mic_device.clone(),
             mic_buffer_us: args.mic_buffer_ms.clamp(2, 200) * 1000,
@@ -270,12 +290,17 @@ mod cli {
         let serve = Arc::new(tokio::sync::Mutex::new(Some(serve)));
         async fn stop_server(shutdown: watch::Sender<bool>, serve: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<anyhow::Result<()>>>>>) {
             let _ = shutdown.send(true);
-            let Some(task) = serve.lock().await.take() else { return };
+            // The lock is held while waiting, so if both exit paths fire at
+            // once the second one waits here for the first to finish instead
+            // of finding nothing to wait for and exiting early.
+            let mut guard = serve.lock().await;
+            let Some(task) = guard.take() else { return };
             // The server gives a session 10 s to stop; allow a little more
             // than that before giving up on a clean exit.
             if tokio::time::timeout(EXIT_TIMEOUT, task).await.is_err() {
                 tracing::error!("the server did not shut down within {EXIT_TIMEOUT:?}; exiting anyway");
             }
+            drop(guard);
         }
         {
             let (shutdown, serve) = (shutdown_tx.clone(), serve.clone());

@@ -219,17 +219,15 @@ mod app {
         let host_key = format!("{host}:{port}");
 
         // A fingerprint on the command line wins; otherwise use the one
-        // remembered for this host, if any.
-        let mut known_hosts = None;
+        // remembered for this host, if any. Either way the host is remembered
+        // after a successful connection.
+        let kh = KnownHosts::load(&KnownHosts::default_path()?)?;
+        let remembered = kh.get(&host_key);
         let pin = match &args.fingerprint {
             Some(text) => Some(parse_fingerprint(text)?),
-            None => {
-                let kh = KnownHosts::load(&KnownHosts::default_path()?)?;
-                let pin = kh.get(&host_key);
-                known_hosts = Some(kh);
-                pin
-            }
+            None => remembered,
         };
+        let known_hosts = Some(kh);
 
         let (max_width, max_height) = parse_size(&args.max_size)?;
         let mic = if args.mic {
@@ -369,7 +367,9 @@ mod app {
     /// open, so the host's handshake deadline does not apply.
     async fn connect(plan: Plan, presenter: Box<dyn Presenter>, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Session> {
         let Plan { mut config, pin, host_key, mut known_hosts, .. } = plan;
-        let first_contact = pin.is_none();
+        // Needs remembering if we have no record of it, or the record differs
+        // from a fingerprint the user gave explicitly.
+        let needs_remembering = known_hosts.as_ref().is_some_and(|kh| pin.is_none() || kh.get(&host_key) != pin);
         config.pin = match pin {
             Some(pin) => pin,
             None => {
@@ -385,7 +385,7 @@ mod app {
         };
         let pin = config.pin;
         let session = Session::connect(config, presenter, on_event).await?;
-        if first_contact {
+        if needs_remembering {
             if let Some(kh) = known_hosts.as_mut() {
                 match kh.remember(&host_key, pin) {
                     Ok(()) => eprintln!("Remembered {host_key}; future connections will require this fingerprint."),

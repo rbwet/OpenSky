@@ -342,3 +342,186 @@ impl Drop for ScreenCapture {
         unsafe { self.stream.stopCaptureWithCompletionHandler(None) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Real capture needs the Screen Recording permission, which a test run
+    //! does not have. What can be tested without it is everything *after*
+    //! ScreenCaptureKit decides to deliver a frame: these tests build sample
+    //! buffers the way the framework does and send them to the actual
+    //! `SCStreamOutput` object through the Objective-C runtime.
+
+    use super::*;
+    use opensky_mac::cf::{cf_i64, kCFAllocatorDefault, CFDictionarySetValue, CfOwned};
+    use opensky_mac::cm::{
+        host_clock_micros, CMSampleBufferCreateReadyWithImageBuffer, CMSampleTimingInfo, CMTime,
+        CMVideoFormatDescriptionCreateForImageBuffer,
+    };
+    use opensky_mac::cv::PixelBufferPool;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    fn output(frames: Arc<Mutex<Vec<CapturedFrame>>>, stops: Arc<Mutex<Vec<String>>>) -> Retained<StreamOutput> {
+        let this = StreamOutput::alloc().set_ivars(Ivars {
+            sink: Box::new(move |f| frames.lock().push(f)),
+            on_stop: Box::new(move |why| stops.lock().push(why)),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// A sample buffer wrapping `pixel_buffer`, stamped `pts_us` on the host
+    /// clock, carrying `SCStreamFrameInfoStatus = status` if given.
+    fn sample(pixel_buffer: &PixelBuffer, pts_us: u64, status: Option<i64>) -> CfOwned {
+        unsafe {
+            let mut format = std::ptr::null();
+            assert_eq!(CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixel_buffer.as_ptr(), &mut format), 0);
+            let format = CfOwned::from_owned(format).unwrap();
+            let timing = CMSampleTimingInfo {
+                duration: CMTime::INVALID,
+                presentation_time_stamp: CMTime::from_micros(pts_us as i64),
+                decode_time_stamp: CMTime::INVALID,
+            };
+            let mut sbuf = std::ptr::null_mut();
+            assert_eq!(
+                CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pixel_buffer.as_ptr(), format.as_ptr(), &timing, &mut sbuf),
+                0
+            );
+            let sbuf = CfOwned::from_owned(sbuf).unwrap();
+            if let Some(status) = status {
+                let attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf.as_mut_ptr(), 1);
+                assert!(!attachments.is_null() && CFArrayGetCount(attachments) == 1);
+                let dict = CFArrayGetValueAtIndex(attachments, 0) as *mut c_void;
+                let value = cf_i64(status);
+                CFDictionarySetValue(dict, SCStreamFrameInfoStatus as *const _ as *const c_void, value.as_ptr());
+            }
+            sbuf
+        }
+    }
+
+    /// Delivers a sample buffer exactly as ScreenCaptureKit would: an
+    /// Objective-C message to the registered output object.
+    fn deliver(out: &StreamOutput, sbuf: &CfOwned, kind: SCStreamOutputType) {
+        unsafe {
+            let sample = &*(sbuf.as_ptr() as *const CMSampleBuffer);
+            // The stream argument is never used by the handler; any object will do.
+            let stream = &*(out as *const StreamOutput as *const SCStream);
+            let _: () = msg_send![out, stream: stream, didOutputSampleBuffer: sample, ofType: kind];
+        }
+    }
+
+    fn frame_buffer() -> PixelBuffer {
+        PixelBufferPool::new(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange).unwrap().get().unwrap().freeze()
+    }
+
+    #[test]
+    fn the_output_object_implements_the_protocols_screencapturekit_expects() {
+        let out = output(Arc::default(), Arc::default());
+        // These are what `addStreamOutput:` and `initWithFilter:configuration:delegate:` check.
+        let _: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*out);
+        let _: &ProtocolObject<dyn SCStreamDelegate> = ProtocolObject::from_ref(&*out);
+        let responds: bool = unsafe { msg_send![&*out, respondsToSelector: objc2::sel!(stream:didOutputSampleBuffer:ofType:)] };
+        assert!(responds);
+        let responds: bool = unsafe { msg_send![&*out, respondsToSelector: objc2::sel!(stream:didStopWithError:)] };
+        assert!(responds);
+    }
+
+    #[test]
+    fn a_complete_frame_reaches_the_sink_with_its_surface_and_timestamps() {
+        let frames: Arc<Mutex<Vec<CapturedFrame>>> = Arc::default();
+        let out = output(frames.clone(), Arc::default());
+        let pb = frame_buffer();
+        // Composited 3 ms ago, on the same clock the handler reads.
+        let displayed = host_clock_micros() - 3_000;
+        let before = now_us();
+        deliver(&out, &sample(&pb, displayed, Some(SCFrameStatus::Complete.0 as i64)), SCStreamOutputType::Screen);
+        let after = now_us();
+
+        let frames = frames.lock();
+        assert_eq!(frames.len(), 1);
+        let f = &frames[0];
+        // The very same GPU surface, not a copy.
+        assert_eq!(f.pixel_buffer.io_surface(), pb.io_surface());
+        assert!(!f.pixel_buffer.io_surface().is_null());
+        assert_eq!(f.display_us, displayed, "the presentation timestamp is taken as the composite time");
+        assert!((before..=after).contains(&f.captured_us), "captured_us is stamped in the callback");
+        let capture_latency = f.captured_us - f.display_us;
+        assert!((3_000..50_000).contains(&capture_latency), "measured capture latency {capture_latency} us");
+    }
+
+    #[test]
+    fn frames_with_nothing_new_are_skipped() {
+        let frames: Arc<Mutex<Vec<CapturedFrame>>> = Arc::default();
+        let out = output(frames.clone(), Arc::default());
+        let pb = frame_buffer();
+        let now = host_clock_micros();
+        for status in [SCFrameStatus::Idle, SCFrameStatus::Blank, SCFrameStatus::Suspended, SCFrameStatus::Started, SCFrameStatus::Stopped] {
+            deliver(&out, &sample(&pb, now, Some(status.0 as i64)), SCStreamOutputType::Screen);
+        }
+        // No status attachment at all: not something ScreenCaptureKit sends for a real frame.
+        deliver(&out, &sample(&pb, now, None), SCStreamOutputType::Screen);
+        // A complete buffer of some other kind (audio) is not video.
+        deliver(&out, &sample(&pb, now, Some(SCFrameStatus::Complete.0 as i64)), SCStreamOutputType(1));
+        assert!(frames.lock().is_empty(), "only complete screen frames are forwarded");
+
+        deliver(&out, &sample(&pb, now, Some(SCFrameStatus::Complete.0 as i64)), SCStreamOutputType::Screen);
+        assert_eq!(frames.lock().len(), 1);
+    }
+
+    /// A timestamp that cannot be right (in the future, or absurdly old) must
+    /// not poison the latency figures: the callback time is used instead.
+    #[test]
+    fn implausible_timestamps_fall_back_to_the_callback_time() {
+        let frames: Arc<Mutex<Vec<CapturedFrame>>> = Arc::default();
+        let out = output(frames.clone(), Arc::default());
+        let pb = frame_buffer();
+        let complete = Some(SCFrameStatus::Complete.0 as i64);
+        let now = host_clock_micros();
+        deliver(&out, &sample(&pb, now + 5_000_000, complete), SCStreamOutputType::Screen); // from the future
+        deliver(&out, &sample(&pb, now.saturating_sub(60_000_000), complete), SCStreamOutputType::Screen); // a minute old
+        deliver(&out, &sample(&pb, 0, complete), SCStreamOutputType::Screen);
+        let frames = frames.lock();
+        assert_eq!(frames.len(), 3);
+        for f in frames.iter() {
+            assert_eq!(f.display_us, f.captured_us);
+        }
+    }
+
+    #[test]
+    fn a_stopped_stream_is_reported() {
+        let stops: Arc<Mutex<Vec<String>>> = Arc::default();
+        let out = output(Arc::default(), stops.clone());
+        unsafe {
+            let error = NSError::errorWithDomain_code_userInfo(&objc2_foundation::NSString::from_str("OpenSkyTest"), -3817, None);
+            let stream = &*(&*out as *const StreamOutput as *const SCStream);
+            let _: () = msg_send![&*out, stream: stream, didStopWithError: &*error];
+        }
+        let stops = stops.lock();
+        assert_eq!(stops.len(), 1);
+        assert!(!stops[0].is_empty());
+    }
+
+    /// The whole capture → hardware encoder hand-off, minus the system: a frame
+    /// delivered through the real callback goes straight into the slot-style
+    /// sink untouched, which is all the host's capture callback does.
+    #[test]
+    fn many_frames_arrive_in_order_without_copying() {
+        let frames: Arc<Mutex<Vec<CapturedFrame>>> = Arc::default();
+        let out = output(frames.clone(), Arc::default());
+        let pool = PixelBufferPool::new(1280, 720, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange).unwrap();
+        let mut surfaces = Vec::new();
+        for i in 0..30u32 {
+            let mut pb = pool.get().unwrap();
+            crate::pattern::draw(&mut pb, i);
+            let pb = pb.freeze();
+            surfaces.push(pb.io_surface());
+            deliver(&out, &sample(&pb, host_clock_micros(), Some(SCFrameStatus::Complete.0 as i64)), SCStreamOutputType::Screen);
+        }
+        let frames = frames.lock();
+        assert_eq!(frames.len(), 30);
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!(crate::pattern::read_index(&f.pixel_buffer), Some(i as u32));
+            assert_eq!(f.pixel_buffer.io_surface(), surfaces[i]);
+        }
+        assert!(frames.windows(2).all(|w| w[1].captured_us >= w[0].captured_us));
+    }
+}
